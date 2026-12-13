@@ -1,5 +1,5 @@
 /* Schützenbuch – Service Worker: macht die App offline nutzbar. */
-const VERSION = '3.5.0';
+const VERSION = '3.22.0';
 const CACHE = 'schuetzenbuch-' + VERSION;
 const ASSETS = [
   './',

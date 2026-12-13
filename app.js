@@ -3,8 +3,8 @@
 'use strict';
 (function () {
   /* ================= Grundlagen ================= */
-  const VERSION = '3.5.0';
-  const TYPES = ['gun', 'ses', 'ammo', 'comp', 'load', 'brass', 'chr', 'cfg', 'kit', 'grp', 'photo'];
+  const VERSION = '3.22.0';
+  const TYPES = ['gun', 'ses', 'ammo', 'comp', 'load', 'brass', 'chr', 'cfg', 'kit', 'grp', 'photo', 'ibc', 'exp'];
   const SYNC_NAME = 'Schuetzenbuch-Sync.json';
 
   const $ = (s, r) => (r || document).querySelector(s);
@@ -40,6 +40,10 @@
   const MRAD_TO_MOA = 3.437746771;
   const IS_TOUCH = /iPhone|iPad|iPod|Android/i.test(navigator.userAgent) || (navigator.maxTouchPoints > 1 && /Macintosh/.test(navigator.userAgent));
   const IS_IOS = /iPhone|iPad|iPod/i.test(navigator.userAgent) || (navigator.maxTouchPoints > 1 && /Macintosh/.test(navigator.userAgent));
+  const IS_ANDROID = /Android/i.test(navigator.userAgent);
+  /* Beschriftung für den Ablageort der Sync-Datei: Android nutzt Google Drive, Apple-Geräte iCloud Drive. */
+  const CLOUD = IS_ANDROID ? 'Google Drive' : 'iCloud Drive';
+  const DEVICES = IS_ANDROID ? 'Handy, Tablet und PC' : 'iPhone, iPad und Mac';
   const STANDALONE = window.navigator.standalone === true || (window.matchMedia && window.matchMedia('(display-mode: standalone)').matches);
 
   function parseNum(s, int) {
@@ -62,6 +66,8 @@
     minus: svgI('<path d="M5 12h14"/>'),
     gear: svgI('<circle cx="12" cy="12" r="3.2"/><path d="M19.4 14.6a1.6 1.6 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.6 1.6 0 0 0-1.8-.3 1.6 1.6 0 0 0-1 1.5v.2a2 2 0 1 1-4 0v-.1a1.6 1.6 0 0 0-1-1.5 1.6 1.6 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.6 1.6 0 0 0 .3-1.8 1.6 1.6 0 0 0-1.5-1h-.2a2 2 0 1 1 0-4h.1a1.6 1.6 0 0 0 1.5-1 1.6 1.6 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.6 1.6 0 0 0 1.8.3h.1a1.6 1.6 0 0 0 1-1.5v-.2a2 2 0 1 1 4 0v.1a1.6 1.6 0 0 0 1 1.5 1.6 1.6 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.6 1.6 0 0 0-.3 1.8v.1a1.6 1.6 0 0 0 1.5 1h.2a2 2 0 1 1 0 4h-.1a1.6 1.6 0 0 0-1.5 1z"/>'),
     chev: '<svg class="chev" viewBox="0 0 8 14" aria-hidden="true"><path d="M1.5 1.5 6.5 7l-5 5.5"/></svg>',
+    euro: svgI('<circle cx="12" cy="12" r="9"/><path d="M15.5 8.5a4 4 0 1 0 0 7M7.5 10.5h6M7.5 13.5h6"/>'),
+    trophy: svgI('<path d="M8 4h8v5a4 4 0 0 1-8 0z"/><path d="M8 6H5v1.5A3 3 0 0 0 8 10.5M16 6h3v1.5a3 3 0 0 1-3 3M12 13v4M9 20h6M10 17h4"/>'),
     check: svgI('<path d="M5 12.5l4.5 4.5L19 7.5"/>'),
     up: svgI('<path d="M7 18.5a4.5 4.5 0 0 1-.7-8.9 6 6 0 0 1 11.6 1.6 3.8 3.8 0 0 1-.4 7.3"/><path d="M12 12.5v8M9 15.5l3-3 3 3"/>'),
     down: svgI('<path d="M7 18.5a4.5 4.5 0 0 1-.7-8.9 6 6 0 0 1 11.6 1.6 3.8 3.8 0 0 1-.4 7.3"/><path d="M12 12.5v8M9 17.5l3 3 3-3"/>'),
@@ -838,16 +844,26 @@
   }
   const isCare = (p) => ['lube', 'clean', 'bore'].indexOf(roleOf(p)) >= 0;
 
-  function partState(p, gr) {
+  /* Beginn der Aufzeichnung einer Waffe: erster Termin mit ihr oder Anlage, was früher ist. Zählt als Startpunkt für Tagesintervalle, solange ein Punkt noch nie erledigt wurde. */
+  function gunFrom(g) {
+    if (!g) return '';
+    return memo('from' + g.id, () => {
+      let d = g.c ? isoDate(new Date(g.c)) : '';
+      live('ses').forEach((s) => { if (validDate(s.date) && (!d || s.date < d) && sesGuns(s).some((x) => x.gid === g.id)) d = s.date; });
+      return d;
+    });
+  }
+  function partState(p, gr, from) {
     const every = +p.every || 0, dd = +p.days || 0;
     const since = Math.max(0, gr - (+p.at || 0));
-    const ds = daysSince(p.last);
+    const never = !validDate(p.last);
+    const ds = daysSince(never ? from : p.last);
     const rr = every ? since / every : 0;
     const dr = dd ? (ds === Infinity ? 1 : Math.max(0, ds) / dd) : 0;
     const v = Math.max(rr, dr);
     const bits = [];
     if (every) bits.push(n0(since) + ' von ' + n0(every) + ' Schuss');
-    if (dd) bits.push(ds === Infinity ? 'noch nie erledigt' : n0(Math.max(0, ds)) + ' von ' + n0(dd) + ' Tagen');
+    if (dd) bits.push(ds === Infinity ? 'noch nie erledigt' : n0(Math.max(0, ds)) + ' von ' + n0(dd) + ' Tagen' + (never ? ' seit Beginn' : ''));
     let rest;
     if (!every && !dd) rest = 'kein Intervall';
     else if (v >= 1) rest = 'fällig';
@@ -862,12 +878,13 @@
   /* Voraussichtliches Fälligkeitsdatum aus Intervall und Schusstempo. */
   function partDue(g, p) {
     const gr = gunRounds(g);
-    const st = partState(p, gr);
+    const st = partState(p, gr, gunFrom(g));
     if (!(+p.every) && !(+p.days)) return null;
     if (st.v >= 1) return today();
     const c = [];
     if (+p.every) { const pace = paceOfGun(g.id); if (pace > 0) c.push(addDays(today(), Math.ceil((+p.every - st.since) / pace))); }
-    if (+p.days && validDate(p.last)) c.push(addDays(p.last, +p.days));
+    const base = validDate(p.last) ? p.last : gunFrom(g);
+    if (+p.days && validDate(base)) c.push(addDays(base, +p.days));
     if (!c.length) return null;
     c.sort();
     return c[0];
@@ -911,9 +928,11 @@
   function magState(k) {
     if (k.cat !== 'Magazin' || !(+k.every)) return null;
     const r = kitRounds(k);
-    const since = Math.max(0, r - (+k.at || 0));
+    /* Das Intervall gilt je Magazin. Bei einem Set verteilt sich die Schusszahl gleichmäßig auf die Magazine. */
+    const qty = Math.max(1, Math.round(+k.qty || 1));
+    const since = Math.max(0, r - (+k.at || 0)) / qty;
     const v = since / +k.every;
-    return { v, since, lvl: v >= 1 ? 'bad' : v >= 0.8 ? 'warn' : 'ok', rest: v >= 1 ? 'Federn fällig' : 'Federn noch ' + n0(+k.every - since) + ' Schuss' };
+    return { v, since, qty, lvl: v >= 1 ? 'bad' : v >= 0.8 ? 'warn' : 'ok', rest: v >= 1 ? 'Federn fällig' : 'Federn noch ' + n0(+k.every - since) + ' Schuss' + (qty > 1 ? ' je Magazin' : '') };
   }
   const kitsLog = (k) => (Array.isArray(k.log) ? k.log : []);
 
@@ -921,7 +940,7 @@
   function gunAlerts(g) {
     const gr = gunRounds(g);
     const out = [];
-    partsOf(g).forEach((p) => { const st = partState(p, gr); if (st.v >= 0.8) out.push({ kind: 'part', g, p, st, v: st.v, title: p.name, rest: st.rest, lvl: st.lvl }); });
+    partsOf(g).forEach((p) => { const st = partState(p, gr, gunFrom(g)); if (st.v >= 0.8) out.push({ kind: 'part', g, p, st, v: st.v, title: p.name, rest: st.rest, lvl: st.lvl }); });
     gunKits(g.id).forEach((k) => {
       const b = batState(k); if (b && b.v >= 0.85) out.push({ kind: 'bat', g, k, v: b.v, title: 'Batterie ' + k.name, rest: b.rest, lvl: b.lvl });
       const z = zeroState(k); if (z && !z.ok) out.push({ kind: 'zero', g, k, v: 0.9, title: k.name, rest: z.txt, lvl: 'warn' });
@@ -968,6 +987,8 @@
 
   /* ---------- Wiederladen, Chrono, Trefferbilder ---------- */
   const loadName = (l) => [l.cal, l.bullet, l.gr ? nd(l.gr, 1) + ' gr' : ''].filter(Boolean).join(' · ');
+  /* Geschossgewicht einer Messung: eigene Angabe, sonst aus der Ladung oder der Munition. */
+  const chrGr = (c) => +c.gr || +(G(c.lid) || {}).gr || +(G(c.aid) || {}).gr || 0;
   function chrStats(c) {
     const raw = (Array.isArray(c.v) ? c.v : []).map(Number).filter((x) => isFinite(x) && x > 0);
     const ms = c.unit === 'fps' ? raw.map((x) => x / MS_TO_FPS) : raw;
@@ -977,8 +998,8 @@
     const sd = n > 1 ? Math.sqrt(sum(ms, (x) => (x - mean) * (x - mean)) / (n - 1)) : 0;
     const es = Math.max.apply(null, ms) - Math.min.apply(null, ms);
     const fps = mean * MS_TO_FPS;
-    const gr = +c.gr || 0;
-    return { n, mean, sd, es, fps, sdF: sd * MS_TO_FPS, esF: es * MS_TO_FPS, pf: gr ? (gr * fps) / 1000 : null, raw };
+    const gr = chrGr(c);
+    return { gr, n, mean, sd, es, fps, sdF: sd * MS_TO_FPS, esF: es * MS_TO_FPS, pf: gr ? (gr * fps) / 1000 : null, raw };
   }
   /* ---------- Rückstoß ----------
      Freier Rückstoß nach SAAMI „Gun Recoil Formulae“ (Rev. 7/9/2018): Impulsbilanz aus Geschoss und Pulvergas.
@@ -1036,8 +1057,869 @@
     return 'am ' + fd(isoDate(d));
   }
 
+  /* ================= Innenballistik ================= */
+  /* Thermodynamisches Modell mit globalen Parametern (Bauart wie NATO STANAG 4367 / Corner):
+     Noble-Abel-Zustandsgleichung, Energiebilanz nach Résal, Lagrange-Druckgefälle,
+     Abbrandgesetz nach Charbonnier (Lebhaftigkeit Ba · Formfunktion · Druck),
+     Einpressdruck, Führungsreibung und Wärmeverlust an die Wand.
+     Eigenständig, ohne App-Abhängigkeiten (läuft auch in Node für die Prüfung). */
+  const IB = (() => {
+    const GR = 6.479891e-5; // kg je grain
+    const CM3_PER_GRH2O = 0.06479891 / 0.9982; // cm³ Wasser je grain (20 °C)
+    const G = {
+      gam: 1.24, // Isentropenexponent der Pulvergase
+      eta: 1.0e-3, // Kovolumen m³/kg
+      rhoS: 1600, // Feststoffdichte kg/m³
+      pig: 4e6, // Zünddruck des Zündhütchens Pa
+      pssR: 25e6, // Einpressdruck Langwaffe Pa
+      pssP: 10e6, // Einpressdruck Kurzwaffe Pa
+      ffr: 0.15, // Führungsreibung als Anteil des Einpressdrucks
+      xe: 3e-3, // Länge der Einpressphase m
+      hk: 1.6, // Wärmeübergangsbeiwert (global abgestimmt)
+      aR: 0.9, aP: 1.0, // Druckexponent des Abbrandgesetzes (Langwaffe, Kurzwaffe), abgestimmt an Herstellerdaten
+      tw: 293, // Wandtemperatur K
+    };
+    // Formfunktion (Abbrandfläche relativ): k > 0 progressiv, k < 0 degressiv, monoton in k
+    const sigma = (psi, k) => (k >= -1 ? Math.sqrt(Math.max(0, 1 + k * psi)) : Math.pow(Math.max(0, 1 - psi), -k / 2));
+
+    // Pulver-Thermodynamik aus Explosionswärme (J/g)
+    function thermo(q) {
+      const Q = (+q || 3850) * 1000;
+      const f = (G.gam - 1) * Q; // spezifische Energie (Impetus) J/kg
+      const T0 = 0.75 * (+q || 3850); // Flammentemperatur K (Näherung)
+      return { f, T0, R: f / T0 };
+    }
+
+    /* Eingaben in SI:
+       d  Geschossdurchmesser m, Vc Hülsenvolumen m³ (Wasser, randvoll), L3 Hülsenlänge m,
+       Lb Lauflänge ab Stoßboden m, coal Patronenlänge m, lb Geschosslänge m, m Geschossmasse kg,
+       w Ladung kg, q Explosionswärme J/g, Ba Lebhaftigkeit 1/(MPa·s), lam Progressivität,
+       pistol bool, pss optional Pa, trace bool */
+    function geo(P) {
+      const Ab = Math.PI / 4 * P.d * P.d;
+      const A = 0.977 * Ab;
+      const seat = Math.max(0, P.lb - (P.coal - P.L3));
+      const V0 = P.V0 > 0 ? P.V0 : P.Vc - seat * Ab;
+      const travel = P.Lb - (P.coal - P.lb);
+      return { Ab, A, seat, V0, travel };
+    }
+
+    function sim(P) {
+      const g = geo(P), th = thermo(P.q);
+      const { A, V0, travel } = g;
+      const m = P.m, w = P.w, gam = G.gam, eta = G.eta, rho = P.rhoS || G.rhoS;
+      const Ba = P.Ba, lam = P.lam || 0;
+      const pss = P.pss || (P.pistol ? G.pssP : G.pssR);
+      const al = P.alpha || (P.pistol ? G.aP : G.aR);
+      if (!(V0 > 0) || !(travel > 0) || !(w > 0) || !(m > 0)) return { err: 'geo' };
+      if (w / rho >= V0 * 0.98) return { err: 'voll' };
+      const lag = 1 + w / (3 * m), brk = (1 + w / (2 * m)) / lag;
+      const S0 = 2 * Math.sqrt(Math.PI * V0 * P.L3) + 2 * V0 / P.L3;
+      const d02 = Math.pow(P.d, -0.2);
+      let psi = Math.min(0.02, G.pig * V0 / (w * th.f)), x = 0, v = 0, Wr = 0, Ql = 0, t = 0, started = false;
+      let pk = 0, tpk = 0, pkMean = 0, tStart = 0;
+      const tr = P.trace ? [] : null;
+      function state(ps, xx, vv, wr, ql) {
+        const Vg = Math.max(V0 * 0.01, V0 + A * xx - w * (1 - ps) / rho - eta * w * ps);
+        const E = w * ps * th.f / (gam - 1) - 0.5 * m * lag * vv * vv - wr - ql;
+        const pm = Math.max(0, (gam - 1) * E / Vg);
+        return { Vg, pm };
+      }
+      function deriv(ps, xx, vv, wr, ql, st) {
+        const s = state(ps, xx, vv, wr, ql);
+        const pb = st ? s.pm / lag : s.pm;
+        const pr = pss * (G.ffr + (1 - G.ffr) * Math.exp(-xx / G.xe));
+        let acc = st ? A * (pb - pr) / m : 0;
+        if (vv <= 0 && acc < 0) acc = 0;
+        const dpsi = ps < 1 ? Ba * sigma(ps, lam) * Math.pow(s.pm * 1e-6, al) * (al === 1 ? 1 : Math.pow(100, 1 - al)) : 0;
+        const mg = w * ps;
+        const T = mg > 0 ? s.pm * s.Vg / (mg * th.R) : G.tw;
+        const rg = mg / s.Vg;
+        const h = G.hk * Math.pow(Math.max(0, rg * (0.5 * vv + 50)), 0.8) * d02;
+        const dq = h * (S0 + Math.PI * P.d * xx) * Math.max(0, T - G.tw);
+        return [dpsi, vv, acc, st ? A * pr * vv : 0, dq, s.pm];
+      }
+      const dtMax = P.pistol ? 1e-6 : 2e-6;
+      let steps = 0, prev = null, exit = null;
+      while (steps++ < 60000) {
+        const k1 = deriv(psi, x, v, Wr, Ql, started);
+        let dt = Math.min(dtMax, 0.004 / Math.max(k1[0], 1e-12));
+        if (started) dt = Math.min(dt, travel / 600 / Math.max(v, 1));
+        const h2 = dt / 2;
+        const a = (k, f) => [Math.min(1, psi + f * k[0]), x + f * k[1], v + f * k[2], Wr + f * k[3], Ql + f * k[4]];
+        const s2 = a(k1, h2), k2 = deriv(...s2, started);
+        const s3 = a(k2, h2), k3 = deriv(...s3, started);
+        const s4 = a(k3, dt), k4 = deriv(...s4, started);
+        prev = { x, v, t, psi };
+        psi = Math.min(1, psi + dt / 6 * (k1[0] + 2 * k2[0] + 2 * k3[0] + k4[0]));
+        x += dt / 6 * (k1[1] + 2 * k2[1] + 2 * k3[1] + k4[1]);
+        v = Math.max(0, v + dt / 6 * (k1[2] + 2 * k2[2] + 2 * k3[2] + k4[2]));
+        Wr += dt / 6 * (k1[3] + 2 * k2[3] + 2 * k3[3] + k4[3]);
+        Ql += dt / 6 * (k1[4] + 2 * k2[4] + 2 * k3[4] + k4[4]);
+        t += dt;
+        const s = state(psi, x, v, Wr, Ql);
+        if (!started && s.pm / lag >= pss) { started = true; tStart = t; }
+        const pbr = started ? s.pm * brk : s.pm;
+        if (pbr > pk) { pk = pbr; tpk = t; pkMean = s.pm; }
+        if (tr && steps % 3 === 0) tr.push([t, x, v, pbr]);
+        if (x >= travel) {
+          const fr = (travel - prev.x) / Math.max(1e-12, x - prev.x);
+          exit = { v: prev.v + fr * (v - prev.v), t: prev.t + fr * (t - prev.t), psi: prev.psi + fr * (psi - prev.psi), pm: s.pm };
+          break;
+        }
+        if (started && v <= 0 && psi >= 1) break;
+        if (!started && psi >= 1) break;
+        if (t > 0.02) break;
+      }
+      const out = { V0, travel, seat: g.seat, pmax: pk, tpk, pkMean, tStart, trace: tr, steps };
+      if (!exit) return Object.assign(out, { err: 'stuck', v0: 0 });
+      return Object.assign(out, { v0: exit.v, tb: exit.t - tStart, psiEnd: exit.psi, pmuz: exit.pm / lag * brk, eff: 0.5 * m * exit.v * exit.v / (w * th.f / (gam - 1)) });
+    }
+
+    // Ba so bestimmen, dass v0 = vT
+    function fitBa(P, vT, lam) {
+      let lo = Math.log(0.2), hi = Math.log(5000), best = null;
+      const run = (lb) => { const r = sim(Object.assign({}, P, { Ba: Math.exp(lb), lam })); return r.err && r.err !== 'stuck' ? null : r; };
+      let rlo = run(lo), rhi = run(hi);
+      if (!rlo || !rhi) return null;
+      if (rhi.v0 < vT) return { Ba: Math.exp(hi), r: rhi, lam, short: true };
+      if (rlo.v0 > vT) return { Ba: Math.exp(lo), r: rlo, lam, short: true };
+      for (let i = 0; i < 44; i++) {
+        const mid = (lo + hi) / 2, r = run(mid);
+        if (!r) return null;
+        best = { Ba: Math.exp(mid), r, lam };
+        if (Math.abs(r.v0 - vT) < (P.tolV || 0.02)) break;
+        if (r.v0 < vT) lo = mid; else hi = mid;
+      }
+      return best;
+    }
+    // Ba und Progressivität so bestimmen, dass v0 = vT und pmax = pT
+    function fitBaLam(P, vT, pT) {
+      let lo = P.kLo != null ? P.kLo : -3, hi = P.kHi != null ? P.kHi : 4, best = null;
+      const at = (l) => fitBa(P, vT, l);
+      let a = at(lo), b = at(hi);
+      if (!a || !b) return null;
+      // höheres k -> niedrigerer Spitzendruck bei gleicher v0
+      if (a.r.pmax < pT) return Object.assign(a, { edge: 'lo' });
+      if (b.r.pmax > pT) return Object.assign(b, { edge: 'hi' });
+      for (let i = 0; i < 30; i++) {
+        const mid = (lo + hi) / 2, c = at(mid);
+        if (!c) return best;
+        best = c;
+        if (Math.abs(c.r.pmax - pT) < pT * (P.tolP || 0.001)) break;
+        if (c.r.pmax > pT) lo = mid; else hi = mid;
+      }
+      return best;
+    }
+    return { G, GR, CM3_PER_GRH2O, sim, geo, fitBa, fitBaLam, sigma, thermo };
+  })();
+  if (typeof module !== 'undefined' && module.exports) module.exports = IB;
+
+  /* Pulverkatalog (erzeugt von data/build_powders.py, nicht von Hand ändern).
+     Spalten: Hersteller | Name | Rang (Abbrand 1 schnell … 268 langsam, Skala der Burn-Rate-Chart 2025) | Bauart | Explosionswärme J/g | Schüttdichte g/l | Flags | Platz in der Hodgdon-Tabelle 2026.
+     Flags: S Flintenpulver, X nicht mehr in der Tabelle 2026 oder auslaufend, E Einordnung geschätzt (nicht in der Hodgdon-Tabelle 2026), I Rang aus der Reihenfolge der Tabelle 2026 umgelegt. */
+  const IB_PW_RAW = `Reload Swiss|RS12|13|F|4050|630||
+  Reload Swiss|RS14|42|F|3200|320||
+  Reload Swiss|RS20|62|F|4100|670||
+  Reload Swiss|RS24|92|N|4350|850||
+  Reload Swiss|RS30|109|E|4000|820|X|
+  Reload Swiss|RS36|129|E|3950|910||
+  Reload Swiss|RS40|153|N|3950|940||
+  Reload Swiss|RS50|175|E|3750|950||
+  Reload Swiss|RS52|188|N|3900|950||
+  Reload Swiss|RS60|201|N|4000|970||
+  Reload Swiss|RS62|205|E|3750|960||
+  Reload Swiss|RS70|234|N|3900|990||
+  Reload Swiss|RS76|244|N|3850|990||
+  Reload Swiss|RS80|260|N|3850|1000||
+  Vihtavuori|N310|3|F||||2
+  Vihtavuori|N320|39|F||||26
+  Vihtavuori|N32C|44|F||||32
+  Vihtavuori|N330|59|F||||37
+  Vihtavuori|N340|67|F||||40
+  Vihtavuori|3N37|80|F||||47
+  Vihtavuori|N350|81|F||||48
+  Vihtavuori|3N38|82|F||||49
+  Vihtavuori|N105|98|E||||59
+  Vihtavuori|N110|105|E||||64
+  Vihtavuori|N120|133|E||||81
+  Vihtavuori|N130|136|E||||84
+  Vihtavuori|N133|142|E||||89
+  Vihtavuori|N530|158|D||||100
+  Vihtavuori|N135|161|E||||102
+  Vihtavuori|N140|176|E||||112
+  Vihtavuori|N540|183|D||||117
+  Vihtavuori|N150|193|E||||124
+  Vihtavuori|N550|202|D||||129
+  Vihtavuori|N160|221|E||||143
+  Vihtavuori|N555|223|D||||144
+  Vihtavuori|N560|228|D||||147
+  Vihtavuori|N165|238|E||||153
+  Vihtavuori|N565|241|D||||157
+  Vihtavuori|N170|242|E||||158
+  Vihtavuori|N568|256|D||||169
+  Vihtavuori|N570|258|D||||171
+  Vihtavuori|24N41|263|E||||173
+  Vihtavuori|20N29|268|E||||177
+  Hodgdon|Perfect Pattern|9.3|F|||IS|6
+  Hodgdon|Titewad|10.9|F|||IS|7
+  Hodgdon|Clays|17|F||||11
+  Hodgdon|Hi-Skor 700-X|19.7|F|||I|13
+  Hodgdon|High Gun|24|F|||IS|16
+  Hodgdon|Titegroup|25|B||||17
+  Hodgdon|HP-38|48|B||||29
+  Hodgdon|Universal|55|F||||35
+  Hodgdon|Trail Boss|56.5|F|||I|23
+  Hodgdon|International|56.5|F|||I|25
+  Hodgdon|HS-6|70|B||||43
+  Hodgdon|CFE Pistol|73|B||||45
+  Hodgdon|Longshot|93|F||||54
+  Hodgdon|Lil'Gun|106|B||||65
+  Hodgdon|H110|107|B||||66
+  Hodgdon|CFE BLK|121|B|||I|74
+  Hodgdon|H4198|131|E||||80
+  Hodgdon|H322|137|E||||85
+  Hodgdon|Benchmark|144|E||||90
+  Hodgdon|H335|145|B||||91
+  Hodgdon|H4895|157|E||||99
+  Hodgdon|Varget|178|E||||113
+  Hodgdon|BL-C(2)|182|B||||116
+  Hodgdon|CFE 223|184|B||||118
+  Hodgdon|Leverevolution|187.8|B|||I|121
+  Hodgdon|H380|189|B||||122
+  Hodgdon|H414|197|B|||X|
+  Hodgdon|H4350|208|E||||133
+  Hodgdon|Hybrid 100V|214|N|||I|137
+  Hodgdon|Superformance|216|B||||139
+  Hodgdon|H4831|227|E||||146
+  Hodgdon|H1000|249|E||||162
+  Hodgdon|Retumbo|253|E||||166
+  Hodgdon|H50BMG|264.2|E|||I|174
+  Hodgdon|US869|265.5|E|||I|175
+  IMR|IMR 4227|112|E||||69
+  IMR|IMR 4198|128|E||||79
+  IMR|IMR 3031|141|E||||88
+  IMR|IMR 8208 XBR|151|E||||95
+  IMR|IMR 4895|159|E||||101
+  IMR|IMR 4166|164|E||||105
+  IMR|IMR 4064|165|E||||106
+  IMR|IMR 4320|179|E|||X|
+  IMR|IMR 4350|204|E||||130
+  IMR|IMR 4451|206|E||||131
+  IMR|IMR 4831|218|E||||141
+  IMR|IMR 4955|230|E|||I|148
+  IMR|IMR 7828SC|239|E||||154
+  IMR|IMR 7977|247|E||||160
+  IMR|IMR 8133|255|E|||I|168
+  Winchester|231|49|B||||30
+  Winchester|244|51|B||||33
+  Winchester|WST|56.5|B|||I|22
+  Winchester|Super Handicap|56.5|B|||IS|24
+  Winchester|WSF|64|B||||39
+  Winchester|AutoComp|72|B||||44
+  Winchester|572|84.7|B|||IS|50
+  Winchester|296|108.7|B|||I|67
+  Winchester|748|180|B||||114
+  Winchester|StaBALL Match|181|B|||I|115
+  Winchester|760|198|B||||126
+  Winchester|StaBALL 6.5|215|B||||138
+  Winchester|StaBALL HD|254|B|||I|167
+  Accurate|Nitro 100|6.1|F|||IS|4
+  Accurate|No. 2|40|B||||27
+  Accurate|Solo 1000|49.5|F|||IS|19
+  Accurate|No. 5|69|B||||42
+  Accurate|No. 7|90|B||||52
+  Accurate|TCM|95|B|||I|56
+  Accurate|No. 9|99|B||||60
+  Accurate|4100|100.3|B|||I|61
+  Accurate|#11 FS|110.3|F|||IS|68
+  Accurate|5744|115.3|E|||I|71
+  Accurate|1680|117|B||||72
+  Accurate|LT-30|119|B|||I|73
+  Accurate|2200|124.3|B|||I|76
+  Accurate|LT-32|127|B||||78
+  Accurate|2015BR|138.5|E|||I|86
+  Accurate|2230|149|B||||93
+  Accurate|2460|150|B||||94
+  Accurate|2495|163|E||||104
+  Accurate|4064|167|E||||108
+  Accurate|2520|171|B||||109
+  Accurate|2700|199|B|||I|127
+  Accurate|4350|211|E||||135
+  Accurate|3100|226|E|||X|
+  Accurate|High Country|240.5|B|||I|156
+  Accurate|MagPro|244.5|B|||I|159
+  Ramshot|Competition|12.4|B|||IS|8
+  Ramshot|Zip|44|B|||I|28
+  Ramshot|True Blue|74|B||||21
+  Ramshot|Silhouette|75|B||||46
+  Ramshot|Enforcer|97|B||||58
+  Ramshot|X-Terminator|147|B|||I|92
+  Ramshot|TAC|155|B||||97
+  Ramshot|Big Game|191|B||||123
+  Ramshot|Hunter|219|B||||142
+  Ramshot|Grand|250|B|||I|163
+  Ramshot|Magnum|251|B||||164
+  Ramshot|LRT|257|B|||I|170
+  Alliant|Extra-Lite|4.6|F|||IS|3
+  Alliant|e3|7.7|F|||IS|5
+  Alliant|Red Dot|14|F||||9
+  Alliant|Promo|15.5|F|||IS|10
+  Alliant|Clay Dot|18.3|F|||IS|12
+  Alliant|Bullseye|21|F||||14
+  Alliant|Sport Pistol|23|F||||15
+  Alliant|American Select|37.2|F|||IS|18
+  Alliant|20/28|46.5|F|||IS|31
+  Alliant|Unique|54|F||||34
+  Alliant|Power Pistol|57|F||||36
+  Alliant|Herco|61.5|F|||I|38
+  Alliant|Green Dot|61.8|F|||IS|20
+  Alliant|BE-86|68|F|||I|41
+  Alliant|Blue Dot|87.3|B|||I|51
+  Alliant|Pro Reach|91.5|B|||IS|53
+  Alliant|410|94|B|||I|55
+  Alliant|2400|96|D|||I|57
+  Alliant|Steel|101.7|B|||IS|62
+  Alliant|Power Pro 300-MP|113.7|B|||I|70
+  Alliant|Reloder 7|125.7|E|||I|77
+  Alliant|Power Pro 1200-R|135|B|||I|83
+  Alliant|Reloder 10X|140|D||||87
+  Alliant|AR-Comp|152|D||||96
+  Alliant|Power Pro Varmint|156|B|||I|98
+  Alliant|Reloder 12|162|D|||I|103
+  Alliant|Reloder 15|172|D||||110
+  Alliant|Reloder 15.5|185.2|D|||I|119
+  Alliant|Power Pro 2000-MR|186.5|B|||I|120
+  Alliant|Power Pro 4000-MR|195.5|B|||I|125
+  Alliant|Reloder 16|207|D||||132
+  Alliant|Reloder 17|209|D||||134
+  Alliant|Reloder 19|217|D||||140
+  Alliant|Reloder 22|233|D||||150
+  Alliant|Reloder 23|237|D||||152
+  Alliant|Reloder 25|240|D||||155
+  Alliant|Reloder 26|248|D||||161
+  Alliant|Reloder 33|260.5|D|||I|172
+  Alliant|Reloder 50|266.8|D|||I|176
+  Norma|R1|1|F||||1
+  Norma|R123|103|F||||63
+  Norma|200|123|E||||75
+  Norma|201|134|E||||82
+  Norma|202|166|E||||107
+  Norma|203-B|173|E||||111
+  Norma|URP|200|E||||128
+  Norma|204|213|E||||136
+  Norma|205|225|E|||I|145
+  Norma|MRP|232|D||||149
+  Norma|MRP2|235|D|||I|151
+  Norma|217|252|D|||I|165
+  Lovex|S011|17|E||640|E|
+  Lovex|D032|35|B||940||
+  Lovex|D036|58|B||||
+  Lovex|S020|70|E||660|E|
+  Lovex|D037.1|90.5|B|||E|
+  Lovex|D037.2|99.5|B|||E|
+  Lovex|S040|100|E||820|E|
+  Lovex|S053|112|E||860|E|
+  Lovex|D060|116|B||||
+  Lovex|D063|118|B||970||
+  Lovex|S060|139|E||890|E|
+  Lovex|D073.4|149.5|B||970|E|
+  Lovex|D073.5|150.5|B||970|E|
+  Lovex|D073.6|174|B||960||
+  Lovex|S062|177|E||890||
+  Lovex|S065|195|E||910||
+  Lovex|S070|212|E||920||
+  Lovex|S071|222|E||910||
+  Lovex|D100|255|B|||E|
+  Vectan|Ba10|14|E|||E|
+  Vectan|Ba9 1/2|20|E|||E|
+  Vectan|AS|30|F|||E|
+  Vectan|Ba9|57|E|||E|
+  Vectan|A1|58|F|||E|
+  Vectan|A0|63|F|||E|
+  Vectan|Ba7 1/2|85|E|||E|
+  Vectan|SP2|95|B|||E|
+  Vectan|Ba6 1/2|108|E|||E|
+  Vectan|SP3|112|B|||E|
+  Vectan|SP10|140|B|||E|
+  Vectan|Tubal 3000|155|E|||E|
+  Vectan|SP9|163|B|||E|
+  Vectan|SP7|172|B|||E|
+  Vectan|Tubal 5000|180|E|||E|
+  Vectan|SP11|190|B|||E|
+  Vectan|Tubal 7000|210|E|||E|
+  Vectan|Tubal 8000|226|E|||E|
+  Vectan|SP13|250|B|||E|
+  RWS|P805|8|B|||E|
+  RWS|P801|22|B|||E|
+  RWS|P804|59|B|||E|
+  RWS|P806|88|B|||E|
+  RWS|R901|138|E|||E|
+  RWS|R902|142|E|||E|
+  RWS|R903|165|E|||E|
+  RWS|R907|192|E|||E|
+  RWS|R904|207|E|||E|
+  RWS|R905|225|E|||E|
+  Somchem|S121|20|B|||E|
+  Somchem|MS200|26|B|||E|
+  Somchem|S265|108|E|||E|
+  Somchem|S321|146|B|||E|
+  Somchem|S335|170|E|||E|
+  Somchem|S341|174|E|||E|
+  Somchem|S355|185|E|||E|
+  Somchem|S365|212|E|||E|
+  Somchem|S361|215|B|||E|
+  Somchem|S385|242|E|||E|`;
+  const IB_PW_ALIAS = {"hodgdonh4227": "imrimr4227", "imrimr7828": "imrimr7828sc"};
+
+  /* ================= Innenballistik: Kaliber und Pulver ================= */
+  /* Kaliber: Maße und Pmax nach C.I.P. (Tabelle Reload Swiss / C.I.P. TDCC). Hülsenvolumen = Wasser randvoll,
+     Richtwert aus der Literatur (Wikipedia, Messlisten); die eigene Hülse besser selbst auswiegen. */
+  const IB_CAL = [
+    // key, Name, Aliase, Geschoss-Ø mm, L3 mm, L6 max mm, Pmax bar, Volumen gr H2O, Standardlauf mm, Kurzwaffe
+    ['9luger', '9 mm Luger', ['9mm', '9x19', '9mmpara', '9mmluger', '9mmparabellum', '9x19mm'], 9.02, 19.15, 29.69, 2350, 13.3, 120, 1],
+    ['38spl', '.38 Special', ['38special', '38spl', '38sp'], 9.07, 29.34, 39.37, 1500, 23.4, 102, 1],
+    ['357mag', '.357 Magnum', ['357magnum', '357mag', '357'], 9.07, 32.77, 40.39, 3000, 26.2, 102, 1],
+    ['40sw', '.40 S&W', ['40sw', '40s&w', '40smithwesson'], 10.16, 21.59, 28.83, 2250, 19.3, 120, 1],
+    ['10auto', '10 mm Auto', ['10mmauto', '10mm'], 10.16, 25.20, 32.00, 2300, 24.1, 120, 1],
+    ['45acp', '.45 ACP', ['45acp', '45auto'], 11.48, 22.81, 32.39, 1300, 25.0, 127, 1],
+    ['223', '.223 Rem.', ['223rem', '223remington', '223', '556nato', '5.56x45', '556x45'], 5.70, 44.70, 57.40, 4300, 31.4, 610, 0],
+    ['22250', '.22-250 Rem.', ['22250', '22250rem'], 5.70, 48.46, 59.69, 4050, 44.6, 610, 0],
+    ['243', '.243 Win.', ['243win', '243winchester', '243'], 6.17, 51.94, 68.83, 4150, 52.8, 610, 0],
+    ['65cm', '6.5 Creedmoor', ['65creedmoor', '65cm', '6.5creedmoor'], 6.71, 48.77, 71.76, 4350, 53.4, 610, 0],
+    ['65x55', '6.5 × 55 SE', ['65x55', '65x55se', '65x55swede'], 6.71, 55.00, 80.00, 3800, 55.0, 600, 0],
+    ['708', '7 mm-08 Rem.', ['7mm08', '7mm08rem', '708'], 7.23, 51.69, 71.12, 4150, 52.2, 610, 0],
+    ['308', '.308 Win.', ['308win', '308winchester', '308', '762x51', '762nato'], 7.82, 51.18, 71.12, 4150, 53.5, 610, 0],
+    ['270', '.270 Win.', ['270win', '270winchester', '270'], 7.06, 64.52, 84.84, 4300, 67.4, 610, 0],
+    ['3006', '.30-06 Springfield', ['3006', '3006springfield', '3006spr', '762x63'], 7.82, 63.35, 84.84, 4050, 68.0, 610, 0],
+    ['7rm', '7 mm Rem. Mag.', ['7mmremmag', '7mmrm', '7remmag'], 7.23, 63.50, 83.57, 4300, 85.0, 660, 0],
+    ['300wm', '.300 Win. Mag.', ['300winmag', '300wm', '300win'], 7.82, 66.55, 84.84, 4300, 90.4, 660, 0],
+    ['300blk', '.300 AAC Blackout', ['300blackout', '300blk', '300aac', '300aacblackout'], 7.82, 34.75, 57.40, 3900, 24.0, 406, 0],
+    ['8x57', '8 × 57 IS', ['8x57is', '8x57', '8x57js'], 8.20, 57.00, 82.00, 3900, 62.7, 600, 0],
+    ['93x62', '9.3 × 62', ['93x62', '9.3x62'], 9.30, 62.00, 83.60, 3900, 78.2, 600, 0],
+    ['338lm', '.338 Lapua Mag.', ['338lapua', '338lm', '338lapuamagnum'], 8.61, 69.20, 93.50, 4200, 114.0, 690, 0],
+  ].map((c) => ({ key: c[0], name: c[1], al: c[2], d: c[3], L3: c[4], L6: c[5], pmax: c[6], cap: c[7], barrel: c[8], pistol: !!c[9] }));
+  const IB_CAL_BY = {};
+  IB_CAL.forEach((c) => { IB_CAL_BY[c.key] = c; });
+  const ibNorm = (s) => String(s || '').toLowerCase().replace(/ß/g, 'ss').replace(/[^a-z0-9&]/g, '');
+  function ibCalFor(s) {
+    const n = ibNorm(s);
+    if (!n) return null;
+    return IB_CAL.find((c) => c.key === n || ibNorm(c.name) === n || c.al.some((a) => ibNorm(a) === n)) || null;
+  }
+
+  /* Pulver: Rang = Abbrandreihenfolge 1 (schnell) … 268 (langsam) aus der Burn Rate Chart 2025 (loaddata.com).
+     Typ: F Blättchen/poröses Kurzwaffenpulver, B Kugelpulver, E Röhrchen einbasig, N Röhrchen NG-imprägniert, D zweibasig.
+     Explosionswärme (J/g) und Schüttdichte (g/l) für Reload Swiss aus den Datenblättern, sonst Richtwerte nach Typ. */
+  const IB_PW_TYPE = { F: ['Blättchen/porös', 4200, 650], B: ['Kugelpulver', 4100, 0], E: ['Röhrchen, einbasig', 3850, 910], N: ['Röhrchen, NG-imprägniert', 3950, 950], D: ['Röhrchen, zweibasig', 4200, 930] };
+  const IB_PW = IB_PW_RAW.split('\n').map((ln) => ln.trim()).filter(Boolean).map((ln) => {
+    const p = ln.split('|'), typ = IB_PW_TYPE[p[3]] || IB_PW_TYPE.E, rank = +p[2], fl = p[6] || '';
+    const bulkDef = p[3] === 'B' ? (rank < 110 ? 800 : 980) : typ[2];
+    return { id: ibNorm(p[0] + p[1]), brand: p[0], name: p[1], rank, typ: p[3], q: +p[4] || typ[1], bulk: +p[5] || bulkDef, known: !!p[4], bkKnown: !!p[5], shot: fl.indexOf('S') >= 0, old: fl.indexOf('X') >= 0, est: fl.indexOf('E') >= 0, interp: fl.indexOf('I') >= 0, r26: +p[7] || 0 };
+  });
+  const IB_PW_BY = {};
+  IB_PW.forEach((p) => { IB_PW_BY[p.id] = p; });
+  Object.keys(IB_PW_ALIAS).forEach((k) => { IB_PW_BY[k] = IB_PW_BY[IB_PW_ALIAS[k]]; });
+  const ibPwLabel = (p) => (p.brand === 'IMR' || p.brand === 'Reload Swiss' && /^RS/.test(p.name) ? p.name : p.brand + ' ' + p.name);
+  function ibPwFor(s) {
+    const n = ibNorm(s);
+    if (!n) return null;
+    return IB_PW_BY[n] || IB_PW_BY[IB_PW_ALIAS[n]] || IB_PW.find((p) => ibNorm(p.name) === n || ibNorm(ibPwLabel(p)) === n) || null;
+  }
+
+  /* ================= Innenballistik: Herstellerdaten im Tool ================= */
+  /* Reload Swiss Ladedaten-Guide 2025 (Herstellerangaben, Druck nach C.I.P. gemessen, V5 = v in 5 m).
+     Je Zeile: Kaliber, Pulver, Geschossgewicht gr, Geschoss, monolithisch, Start gr/m/s/bar, Max gr/m/s/bar, Testlauf mm, Patronenlänge mm, Hülsenraum unter dem Geschoss cm³ (aus Füllgrad).
+     IB_REF_COEF: Lebhaftigkeit und Progressivität je Kaliber und Pulver, am Modell aus diesen Ladungen ermittelt (Median). */
+  const IB_REF_SRC = 'Reload Swiss Ladedaten-Guide 2025';
+  const IB_REF = [["308","reloadswissrs40",168,"Barnes TTSX BT",1,32.4,631,2163,40.1,788,3689,600,71.1,2.737],
+    ["308","reloadswissrs50",168,"Barnes TTSX BT",1,37.2,630,2079,42.6,751,3230,600,71.1,2.767],
+    ["308","reloadswissrs52",168,"Barnes TTSX BT",1,37,648,2130,42.4,765,3088,600,71.1,2.754],
+    ["308","reloadswissrs40",180,"Fox Classic Hunter",1,30.1,594,2178,38.6,773,4093,600,70.5,2.772],
+    ["308","reloadswissrs50",180,"Fox Classic Hunter",1,33.2,588,2105,42,764,3956,600,70.5,2.781],
+    ["308","reloadswissrs52",180,"Fox Classic Hunter",1,33.5,598,1976,41.7,769,3567,600,70.5,2.761],
+    ["308","reloadswissrs60",180,"Fox Classic Hunter",1,36.3,588,2153,42.7,732,3458,600,70.5,2.769],
+    ["308","reloadswissrs40",180,"Norma Oryx",0,35.5,675,2716,39.7,756,3728,600,68.7,3.041],
+    ["308","reloadswissrs50",180,"Norma Oryx",0,38.4,649,2348,44.8,764,3681,600,68.7,3.087],
+    ["308","reloadswissrs52",180,"Norma Oryx",0,38.1,655,2202,44.8,793,3687,600,68.7,3.056],
+    ["308","reloadswissrs60",180,"Norma Oryx",0,39.2,592,1988,45.8,731,3122,600,68.7,3.09],
+    ["308","reloadswissrs62",180,"Norma Oryx",0,38.7,530,1322,45.4,674,2260,600,68.7,3.064],
+    ["308","reloadswissrs40",200,"Sierra SBT",0,33.5,628,2546,38.7,726,3852,600,71.1,2.9],
+    ["308","reloadswissrs50",200,"Sierra SBT",0,36.4,601,2150,42.7,721,3575,600,71.1,2.913],
+    ["308","reloadswissrs52",200,"Sierra SBT",0,36.1,614,2113,42.4,744,3566,600,71.1,2.892],
+    ["308","reloadswissrs60",200,"Sierra SBT",0,37,552,1833,43.5,695,3032,600,71.1,2.906],
+    ["308","reloadswissrs62",200,"Sierra SBT",0,36.6,493,1208,42.7,625,2054,600,71.1,2.911],
+    ["308","reloadswissrs40",240,"Sierra HPBT MatchKing",0,30.9,584,2625,35.5,666,3877,650,70,2.523],
+    ["308","reloadswissrs50",240,"Sierra HPBT MatchKing",0,35.6,602,2678,39.5,666,3644,650,70,2.694],
+    ["308","reloadswissrs52",240,"Sierra HPBT MatchKing",0,35.5,608,2484,40.1,693,3800,650,70,2.656],
+    ["308","reloadswissrs60",240,"Sierra HPBT MatchKing",0,35.8,568,2268,40.1,644,3010,650,70,2.679],
+    ["65cm","reloadswissrs50",93,"RWS Evo Green",1,37.7,831,2480,44.1,990,3957,600,69.1,3.008],
+    ["65cm","reloadswissrs52",93,"RWS Evo Green",1,37.2,838,2297,43.7,1007,3846,600,69.1,2.981],
+    ["65cm","reloadswissrs50",108,"Lapua Scenar",0,36.6,812,2848,41.2,916,3945,600,71.3,3.088],
+    ["65cm","reloadswissrs52",108,"Lapua Scenar",0,37.8,851,2959,41.7,944,3977,600,71.3,3.058],
+    ["65cm","reloadswissrs60",108,"Lapua Scenar",0,41.7,856,3021,45.5,952,3943,600,71.3,3.07],
+    ["65cm","reloadswissrs62",108,"Lapua Scenar",0,43.2,845,2826,45.5,892,3237,600,71.3,3.071],
+    ["65cm","reloadswissrs60",110,"Hasler Hunting",1,38.7,757,2324,45.8,938,3909,600,69.3,3.029],
+    ["65cm","reloadswissrs60",120,"Hornady CX",1,37.7,760,2841,43.1,872,3890,600,71.7,2.938],
+    ["65cm","reloadswissrs62",120,"Hornady CX",1,37.2,776,3184,44.8,869,3889,600,71.7,2.936],
+    ["65cm","reloadswissrs60",120,"Barnes TTSX BT",1,38.4,775,2980,43.1,875,3925,600,70.8,2.999],
+    ["65cm","reloadswissrs62",120,"Barnes TTSX BT",1,38,764,2989,45.5,885,3972,600,70.8,2.982],
+    ["65cm","reloadswissrs52",123,"Fox Classic Hunter",1,33.6,775,3365,37.7,853,4092,600,69.5,2.857],
+    ["65cm","reloadswissrs60",123,"Fox Classic Hunter",1,36.7,756,2923,42.1,863,3864,600,69.5,2.87],
+    ["65cm","reloadswissrs62",123,"Fox Classic Hunter",1,38.6,774,3099,43.5,859,3872,600,69.5,2.879],
+    ["65cm","reloadswissrs60",123,"Sierra HPBT MatchKing",0,38.7,776,2676,43.5,886,3827,600,70.7,3.027],
+    ["65cm","reloadswissrs62",123,"Sierra HPBT MatchKing",0,38.4,719,2177,46.3,893,3912,600,70.7,3.034],
+    ["65cm","reloadswissrs60",130,"Hornady CX",1,36.9,734,2965,41.8,837,3923,600,71.7,2.879],
+    ["65cm","reloadswissrs62",130,"Hornady CX",1,36.4,725,3135,43.2,826,3908,600,71.7,2.887],
+    ["65cm","reloadswissrs60",130,"Barnes TSX BT",1,37.5,743,3072,42,834,3967,600,70.4,2.985],
+    ["65cm","reloadswissrs62",130,"Barnes TSX BT",1,37.5,751,3400,44,835,4018,600,70.4,2.97],
+    ["65cm","reloadswissrs60",139,"Lapua Scenar",0,36.1,723,2757,41.8,838,4014,600,71.7,3.003],
+    ["65cm","reloadswissrs62",139,"Lapua Scenar",0,37.8,727,2850,43.5,829,3946,600,71.7,2.996],
+    ["65cm","reloadswissrs50",140,"Hornady ELD Match",0,31.6,679,2672,38,792,3998,600,71.1,2.945],
+    ["65cm","reloadswissrs52",140,"Hornady ELD Match",0,32.1,696,2672,38,808,3993,600,71.1,2.979],
+    ["65cm","reloadswissrs60",140,"Hornady ELD Match",0,34,674,2336,42.1,834,3883,600,71.1,2.992],
+    ["65cm","reloadswissrs62",140,"Hornady ELD Match",0,35.5,667,2250,44.8,840,4031,600,71.1,2.994],
+    ["65cm","reloadswissrs70",140,"Hornady ELD Match",0,40.9,737,2760,45.5,835,3778,600,71.1,2.949],
+    ["65cm","reloadswissrs60",140,"Nosler HPBT RDF",0,35.6,705,2487,42.1,841,3966,600,71.7,2.96],
+    ["65cm","reloadswissrs62",140,"Nosler HPBT RDF",0,37.5,712,2589,44.3,840,4003,600,71.7,2.961],
+    ["65cm","reloadswissrs52",143,"Hornady ELD-X",0,31.3,693,2804,37,795,4070,600,71.1,2.901],
+    ["65cm","reloadswissrs60",143,"Hornady ELD-X",0,33.2,671,2370,41.1,817,3856,600,71.1,2.952],
+    ["65cm","reloadswissrs62",143,"Hornady ELD-X",0,34.9,683,2569,43.1,817,3948,600,71.1,2.939],
+    ["65cm","reloadswissrs70",143,"Hornady ELD-X",0,39.8,732,2829,44.4,823,3796,600,71.1,2.877],
+    ["65cm","reloadswissrs62",147,"Hornady ELD Match",0,36.7,702,2913,42.9,809,4012,600,71.7,2.896],
+    ["65cm","reloadswissrs70",147,"Hornady ELD Match",0,37.5,679,2484,44.8,821,3984,600,71.7,2.875],
+    ["9luger","reloadswissrs12",90,"Sierra HP",0,4.5,366,1369,5.1,413,2196,122,25.7,0.541],
+    ["9luger","reloadswissrs12",95,"Sierra FMJ",0,4.2,319,958,5.2,399,1985,122,25.9,0.622],
+    ["9luger","reloadswissrs20",95,"Sierra FMJ",0,5.2,344,1163,6.9,425,1957,122,25.9,0.585],
+    ["9luger","reloadswissrs24",95,"Sierra FMJ",0,6.9,351,1327,8.5,426,2168,122,25.9,0.623],
+    ["9luger","reloadswissrs12",100,"H&N HS HP",0,3.5,298,833,4.5,390,2122,150,27.7,0.681],
+    ["9luger","reloadswissrs20",100,"H&N HS HP",0,4.9,353,1191,6,415,1968,150,27.7,0.675],
+    ["9luger","reloadswissrs12",115,"Sierra FMJ",0,3.5,290,1180,4.3,346,2188,122,27.9,0.481],
+    ["9luger","reloadswissrs20",115,"Sierra FMJ",0,4,270,959,5.4,350,1789,122,27.9,0.454],
+    ["9luger","reloadswissrs24",115,"Sierra FMJ",0,5.4,262,1042,6.6,337,1793,122,27.9,0.479],
+    ["9luger","reloadswissrs20",115,"H&N HS HP",0,4.5,311,1185,6,395,2055,150,28,0.604],
+    ["9luger","reloadswissrs12",115,"Campro RN",0,4.2,324,1543,4.9,362,2299,122,29,0.655],
+    ["9luger","reloadswissrs20",115,"Campro RN",0,5.4,347,1598,6.2,389,2148,122,29,0.625],
+    ["9luger","reloadswissrs24",115,"Campro RN",0,7.3,336,1578,8.2,376,2028,122,29,0.658],
+    ["9luger","reloadswissrs12",121,"Campro FCP RN",0,3.7,275,1063,4.5,336,2123,122,29.2,0.538],
+    ["9luger","reloadswissrs20",121,"Campro FCP RN",0,4.6,303,1208,5.4,345,1855,122,29.2,0.502],
+    ["9luger","reloadswissrs24",121,"Campro FCP RN",0,5.4,248,898,7.1,344,1885,122,29.2,0.531],
+    ["9luger","reloadswissrs12",121,"Campro HB RN",0,3.7,290,1305,4.3,330,2017,122,29.2,0.539],
+    ["9luger","reloadswissrs20",121,"Campro HB RN",0,4.3,287,1077,5.6,349,1927,122,29.2,0.516],
+    ["9luger","reloadswissrs24",121,"Campro HB RN",0,5.4,261,963,7.3,353,1960,122,29.2,0.54],
+    ["9luger","reloadswissrs24",123,"S&B FMJ",0,6.8,335,1859,7.9,378,2375,122,30,0.585],
+    ["9luger","reloadswissrs12",124,"Campro FCP RN",0,3.4,272,1047,4.2,325,1928,122,29.2,0.665],
+    ["9luger","reloadswissrs20",124,"Campro FCP RN",0,4.2,287,1131,5.7,353,1960,122,29.2,0.626],
+    ["9luger","reloadswissrs24",124,"Campro FCP RN",0,5.4,260,1027,6.9,340,1867,122,29.2,0.649],
+    ["9luger","reloadswissrs12",124,"Alsa Pro FMJ",0,3.5,287,1513,4,316,2157,122,28.7,0.514],
+    ["9luger","reloadswissrs20",124,"Alsa Pro FMJ",0,4,285,1104,5.2,338,1831,122,28.7,0.484],
+    ["9luger","reloadswissrs24",124,"Alsa Pro FMJ",0,5.9,287,1378,7.1,346,2081,122,28.7,0.515],
+    ["9luger","reloadswissrs12",124,"RWS Hexagon",0,2.9,246,858,3.7,311,1794,122,29.2,0.604],
+    ["9luger","reloadswissrs20",124,"RWS Hexagon",0,4.2,298,1333,5.4,348,2034,122,29.2,0.574],
+    ["9luger","reloadswissrs24",124,"RWS Hexagon",0,5.4,276,1246,6.8,351,2174,122,29.2,0.603],
+    ["9luger","reloadswissrs12",124,"Ares CEPRX RNBB",0,3.7,307,1751,4.3,327,2276,122,29.4,0.546],
+    ["9luger","reloadswissrs20",124,"Ares CEPRX RNBB",0,4.5,324,1627,5.2,358,2258,122,29.4,0.513],
+    ["9luger","reloadswissrs24",124,"Ares CEPRX RNBB",0,6.6,329,1686,7.6,373,2284,122,29.4,0.547],
+    ["9luger","reloadswissrs12",125,"Sierra FMJ",0,2.9,256,1175,3.7,313,2255,122,27.7,0.501],
+    ["9luger","reloadswissrs20",125,"Sierra FMJ",0,4.2,300,1588,5.2,347,2296,122,27.7,0.47],
+    ["9luger","reloadswissrs24",125,"Sierra FMJ",0,5.6,284,1512,6.5,343,2145,122,27.7,0.501],
+    ["9luger","reloadswissrs12",125,"H&N Accu Bull HP",0,2.9,256,1355,3.7,307,2130,150,27.7,0.56],
+    ["9luger","reloadswissrs20",125,"H&N Accu Bull HP",0,4,285,1363,4.9,341,2068,150,27.7,0.545],
+    ["9luger","reloadswissrs12",125,"H&N HS TC",0,2.9,269,1109,3.7,321,2008,150,27.7,0.552],
+    ["9luger","reloadswissrs12",147,"Campro FCP RNFP",0,2.8,217,923,3.5,279,2016,122,29.1,0.571],
+    ["9luger","reloadswissrs20",147,"Campro FCP RNFP",0,3.5,248,1120,4.8,310,2190,122,29.1,0.546],
+    ["9luger","reloadswissrs24",147,"Campro FCP RNFP",0,4.8,236,1083,6.3,315,2067,122,29.1,0.572],
+    ["9luger","reloadswissrs20",147,"Ares FC RNFP",0,3.7,279,1545,5.2,307,2073,122,29.5,0.461],
+    ["9luger","reloadswissrs24",147,"Ares FC RNFP",0,4.8,259,1410,5.9,310,1979,122,29.5,0.494],
+    ["9luger","reloadswissrs20",157,"Geco FN",0,3.4,228,1314,4.2,268,2002,122,29.7,0.442],
+    ["40sw","reloadswissrs12",180,"Geco FMJ",0,4.2,251,1321,4.8,288,2046,120,28.4,0.658],
+    ["40sw","reloadswissrs20",180,"Geco FMJ",0,5.7,291,1672,6.5,316,2043,120,28.4,0.616],
+    ["40sw","reloadswissrs24",180,"Geco FMJ",0,7.1,271,1504,7.9,302,1856,120,28.4,0.648],
+    ["40sw","reloadswissrs12",180,"H&N TC",0,4,248,1252,4.5,279,1808,120,28.4,0.617],
+    ["40sw","reloadswissrs20",180,"H&N TC",0,5.4,288,1678,5.9,303,1873,120,28.4,0.582],
+    ["40sw","reloadswissrs24",180,"H&N TC",0,7.1,282,1623,7.6,305,1937,120,28.4,0.61]];
+  const IB_REF_COEF = {"308|reloadswissrs40":[5.585,-0.184,5],
+    "308|reloadswissrs50":[4.419,0.582,5],
+    "308|reloadswissrs52":[4.085,1.375,5],
+    "308|reloadswissrs60":[3.713,2.031,4],
+    "308|reloadswissrs62":[3.02,4,2],
+    "65cm|reloadswissrs50":[5.452,-0.238,3],
+    "65cm|reloadswissrs52":[5.449,-0.539,5],
+    "65cm|reloadswissrs60":[4.051,0.418,12],
+    "65cm|reloadswissrs62":[3.949,0.719,12],
+    "65cm|reloadswissrs70":[3.266,1.703,3],
+    "9luger|reloadswissrs12":[44.261,-1.25,15],
+    "9luger|reloadswissrs20":[25.081,-0.648,16],
+    "9luger|reloadswissrs24":[15.235,-0.32,13],
+    "40sw|reloadswissrs12":[43.934,-1.154,2],
+    "40sw|reloadswissrs20":[23.534,-0.594,2],
+    "40sw|reloadswissrs24":[16.087,-0.484,2]};
+
+  /* Herstellerladedaten (erzeugt von data/build_loaddata.py, nicht von Hand ändern).
+     Je Zeile: Kaliber, Pulver, Geschossgewicht gr, Hersteller, Typ, Start gr, v Start m/s, Max gr, v Max m/s, Druck Max bar (0 = nicht angegeben),
+     Patronenlänge mm, Testlauf mm, Quelle (Index in IB_LD_SRC), Max gepresst (1), Start g, Max g (wenn die Quelle in Gramm druckt). */
+  const IB_LD_SRC = ["Explosia Lovex Reloading Guide 2020 (C.I.P.), Lauf 150 mm", "Vihtavuori Reloading Guide 2025, Testlauf 100 mm"];
+  const IB_LD_RAW = [
+    ["9luger", "lovexs011", 115, "Ares", "(L) RNBB", 3.09, 310, 3.4, 340, 2280, 28.2, 150, 0, 0, 0.2, 0.22],
+    ["9luger", "lovexd032", 115, "Ares", "(L) RNBB", 3.55, 330, 4.09, 350, 2290, 28.2, 150, 0, 0, 0.23, 0.265],
+    ["9luger", "lovexs020", 115, "Ares", "(L) RNBB", 4.01, 330, 4.24, 355, 2300, 28.2, 150, 0, 0, 0.26, 0.275],
+    ["9luger", "lovexd036", 115, "Ares", "(L) RNBB", 5.09, 335, 5.63, 365, 2310, 28.2, 150, 0, 0, 0.33, 0.365],
+    ["9luger", "lovexd0371", 115, "Ares", "(L) RNBB", 6.48, 330, 7.33, 360, 2280, 28.2, 150, 0, 0, 0.42, 0.475],
+    ["9luger", "lovexs011", 124, "Ares", "(L) RNBB", 2.78, 290, 3.24, 320, 2340, 28.2, 150, 0, 0, 0.18, 0.21],
+    ["9luger", "lovexd032", 124, "Ares", "(L) RNBB", 2.93, 300, 3.78, 330, 2320, 28.2, 150, 0, 0, 0.19, 0.245],
+    ["9luger", "lovexs020", 124, "Ares", "(L) RNBB", 3.7, 310, 4.01, 340, 2300, 28.2, 150, 0, 0, 0.24, 0.26],
+    ["9luger", "lovexd036", 124, "Ares", "(L) RNBB", 4.78, 300, 5.25, 335, 2290, 28.2, 150, 0, 0, 0.31, 0.34],
+    ["9luger", "lovexd0371", 124, "Ares", "(L) RNBB", 6.33, 310, 6.94, 340, 2320, 28.2, 150, 0, 0, 0.41, 0.45],
+    ["9luger", "lovexs011", 124, "Sellier & Bellot", "(L) LRN", 3.86, 330, 4.24, 350, 2280, 28.4, 150, 0, 0, 0.25, 0.275],
+    ["9luger", "lovexd032", 124, "Sellier & Bellot", "(L) LRN", 4.01, 330, 4.4, 350, 2290, 28.4, 150, 0, 0, 0.26, 0.285],
+    ["9luger", "lovexs020", 124, "Sellier & Bellot", "(L) LRN", 4.32, 330, 4.94, 360, 2300, 28.4, 150, 0, 0, 0.28, 0.32],
+    ["9luger", "lovexd036", 124, "Sellier & Bellot", "(L) LRN", 5.71, 340, 6.33, 380, 2310, 28.4, 150, 0, 0, 0.37, 0.41],
+    ["9luger", "lovexd0371", 124, "Sellier & Bellot", "(L) LRN", 6.94, 340, 7.72, 380, 2280, 28.4, 150, 0, 0, 0.45, 0.5],
+    ["9luger", "lovexs011", 127, "Ares", "(L) RNSBBNG", 2.47, 250, 3.09, 290, 2340, 28.4, 150, 0, 0, 0.16, 0.2],
+    ["9luger", "lovexd032", 127, "Ares", "(L) RNSBBNG", 2.93, 260, 3.55, 330, 2320, 28.4, 150, 0, 0, 0.19, 0.23],
+    ["9luger", "lovexs020", 127, "Ares", "(L) RNSBBNG", 3.86, 320, 4.01, 335, 2300, 28.4, 150, 0, 0, 0.25, 0.26],
+    ["9luger", "lovexd036", 127, "Ares", "(L) RNSBBNG", 4.48, 320, 4.94, 330, 2320, 28.4, 150, 0, 0, 0.29, 0.32],
+    ["9luger", "lovexd0371", 127, "Ares", "(L) RNSBBNG", 6.33, 310, 6.79, 340, 2320, 28.4, 150, 0, 0, 0.41, 0.44],
+    ["9luger", "lovexs011", 153, "Ares", "(L) RNSBBNG", 2.47, 240, 2.93, 270, 2340, 28.4, 150, 0, 0, 0.16, 0.19],
+    ["9luger", "lovexd032", 153, "Ares", "(L) RNSBBNG", 2.93, 250, 3.4, 290, 2320, 28.4, 150, 0, 0, 0.19, 0.22],
+    ["9luger", "lovexs020", 153, "Ares", "(L) RNSBBNG", 3.4, 270, 3.7, 300, 2350, 28.4, 150, 0, 0, 0.22, 0.24],
+    ["9luger", "lovexd036", 153, "Ares", "(L) RNSBBNG", 4.32, 290, 4.78, 310, 2270, 28.4, 150, 0, 0, 0.28, 0.31],
+    ["9luger", "lovexd0371", 153, "Ares", "(L) RNSBBNG", 5.86, 295, 6.48, 320, 2320, 28.4, 150, 0, 0, 0.38, 0.42],
+    ["9luger", "lovexs011", 100, "Sellier & Bellot", "SP", 4.17, 370, 4.63, 400, 2340, 27.5, 150, 0, 0, 0.27, 0.3],
+    ["9luger", "lovexd032", 100, "Sellier & Bellot", "SP", 4.01, 350, 4.63, 400, 2320, 27.5, 150, 0, 0, 0.26, 0.3],
+    ["9luger", "lovexs020", 100, "Sellier & Bellot", "SP", 4.94, 370, 5.56, 415, 2290, 27.5, 150, 0, 0, 0.32, 0.36],
+    ["9luger", "lovexd036", 100, "Sellier & Bellot", "SP", 6.02, 360, 6.94, 420, 2280, 27.5, 150, 0, 0, 0.39, 0.45],
+    ["9luger", "lovexd0371", 100, "Sellier & Bellot", "SP", 7.25, 360, 8.33, 400, 2260, 27.5, 150, 0, 0, 0.47, 0.54],
+    ["9luger", "lovexs011", 115, "Sellier & Bellot", "FMJ", 4.01, 350, 4.32, 360, 2350, 29.69, 150, 0, 0, 0.26, 0.28],
+    ["9luger", "lovexd032", 115, "Sellier & Bellot", "FMJ", 3.86, 325, 4.32, 375, 2340, 29.69, 150, 0, 0, 0.25, 0.28],
+    ["9luger", "lovexs020", 115, "Sellier & Bellot", "FMJ", 5.02, 340, 5.32, 380, 2350, 29.69, 150, 0, 0, 0.325, 0.345],
+    ["9luger", "lovexd036", 115, "Sellier & Bellot", "FMJ", 6.02, 340, 7.1, 390, 2330, 29.69, 150, 0, 0, 0.39, 0.46],
+    ["9luger", "lovexd0371", 115, "Sellier & Bellot", "FMJ", 7.72, 350, 8.8, 390, 2250, 29.69, 150, 0, 0, 0.5, 0.57],
+    ["9luger", "lovexs011", 115, "Sellier & Bellot", "JHP", 3.55, 320, 3.86, 350, 2200, 26.9, 150, 0, 0, 0.23, 0.25],
+    ["9luger", "lovexd032", 115, "Sellier & Bellot", "JHP", 3.55, 320, 3.86, 350, 2300, 26.9, 150, 0, 0, 0.23, 0.25],
+    ["9luger", "lovexs020", 115, "Sellier & Bellot", "JHP", 4.32, 340, 4.63, 370, 2310, 26.9, 150, 0, 0, 0.28, 0.3],
+    ["9luger", "lovexd036", 115, "Sellier & Bellot", "JHP", 5.09, 340, 5.56, 370, 2290, 26.9, 150, 0, 0, 0.33, 0.36],
+    ["9luger", "lovexd0371", 115, "Sellier & Bellot", "JHP", 6.17, 320, 6.79, 360, 2340, 26.9, 150, 0, 0, 0.4, 0.44],
+    ["9luger", "lovexs011", 124, "Sellier & Bellot", "SP", 4.01, 340, 4.4, 360, 2320, 28.4, 150, 0, 0, 0.26, 0.285],
+    ["9luger", "lovexd032", 124, "Sellier & Bellot", "SP", 4.01, 330, 4.4, 355, 2300, 28.4, 150, 0, 0, 0.26, 0.285],
+    ["9luger", "lovexs020", 124, "Sellier & Bellot", "SP", 4.48, 340, 5.09, 370, 2310, 28.4, 150, 0, 0, 0.29, 0.33],
+    ["9luger", "lovexd036", 124, "Sellier & Bellot", "SP", 5.71, 340, 6.33, 380, 2320, 28.4, 150, 0, 0, 0.37, 0.41],
+    ["9luger", "lovexd0371", 124, "Sellier & Bellot", "SP", 6.94, 340, 7.72, 380, 2290, 28.4, 150, 0, 0, 0.45, 0.5],
+    ["9luger", "lovexs011", 124, "Sellier & Bellot", "FMJ", 3.86, 325, 4.32, 355, 2290, 29.69, 150, 0, 0, 0.25, 0.28],
+    ["9luger", "lovexd032", 124, "Sellier & Bellot", "FMJ", 3.86, 325, 4.17, 350, 2350, 29.69, 150, 0, 0, 0.25, 0.27],
+    ["9luger", "lovexs020", 124, "Sellier & Bellot", "FMJ", 4.94, 330, 5.4, 375, 2340, 29.69, 150, 0, 0, 0.32, 0.35],
+    ["9luger", "lovexd036", 124, "Sellier & Bellot", "FMJ", 5.86, 340, 6.94, 375, 2320, 29.69, 150, 0, 0, 0.38, 0.45],
+    ["9luger", "lovexd0371", 124, "Sellier & Bellot", "FMJ", 7.56, 345, 8.64, 380, 2320, 29.69, 150, 0, 0, 0.49, 0.56],
+    ["9luger", "lovexs011", 140, "Sellier & Bellot", "FMJ Subsonic", 2.93, 280, 3.32, 305, 2340, 26.5, 150, 0, 0, 0.19, 0.215],
+    ["9luger", "lovexd032", 140, "Sellier & Bellot", "FMJ Subsonic", 3.09, 280, 3.24, 300, 2310, 26.5, 150, 0, 0, 0.2, 0.21],
+    ["9luger", "lovexs020", 140, "Sellier & Bellot", "FMJ Subsonic", 3.4, 285, 3.86, 310, 2290, 26.5, 150, 0, 0, 0.22, 0.25],
+    ["9luger", "lovexd036", 140, "Sellier & Bellot", "FMJ Subsonic", 4.01, 270, 4.48, 310, 2100, 26.5, 150, 0, 0, 0.26, 0.29],
+    ["9luger", "lovexd0371", 140, "Sellier & Bellot", "FMJ Subsonic", 5.09, 280, 5.56, 310, 2240, 26.5, 150, 0, 0, 0.33, 0.36],
+    ["9luger", "vihtavuorin310", 90, "Hornady", "HP-XTP", 3.9, 369, 4.2, 384, 0, 27.0, 100, 1, 0, 0, 0],
+    ["9luger", "vihtavuorin320", 90, "Hornady", "HP-XTP", 4.8, 401, 5.3, 421, 0, 27.0, 100, 1, 0, 0, 0],
+    ["9luger", "vihtavuorin330", 90, "Hornady", "HP-XTP", 5.6, 420, 6.1, 439, 0, 27.0, 100, 1, 0, 0, 0],
+    ["9luger", "vihtavuorin340", 90, "Hornady", "HP-XTP", 5.5, 423, 6.2, 452, 0, 27.0, 100, 1, 0, 0, 0],
+    ["9luger", "vihtavuorin350", 90, "Hornady", "HP-XTP", 6.4, 424, 7.2, 456, 0, 27.0, 100, 1, 0, 0, 0],
+    ["9luger", "vihtavuori3n37", 90, "Hornady", "HP-XTP", 6.4, 437, 7.2, 461, 0, 27.0, 100, 1, 0, 0, 0],
+    ["9luger", "vihtavuorin310", 100, "H&N", "HP HS", 3.2, 325, 3.9, 373, 0, 28.0, 100, 1, 0, 0, 0],
+    ["9luger", "vihtavuorin320", 100, "H&N", "HP HS", 4.2, 355, 4.8, 401, 0, 28.0, 100, 1, 0, 0, 0],
+    ["9luger", "vihtavuorin330", 100, "H&N", "HP HS", 4.9, 370, 5.6, 421, 0, 28.0, 100, 1, 0, 0, 0],
+    ["9luger", "vihtavuorin340", 100, "H&N", "HP HS", 4.8, 372, 5.7, 426, 0, 28.0, 100, 1, 0, 0, 0],
+    ["9luger", "vihtavuorin320", 100, "Speer", "HP", 4.7, 373, 5.1, 398, 0, 27.5, 100, 1, 0, 0, 0],
+    ["9luger", "vihtavuorin330", 100, "Speer", "HP", 5.4, 393, 5.9, 416, 0, 27.5, 100, 1, 0, 0, 0],
+    ["9luger", "vihtavuorin340", 100, "Speer", "HP", 5.7, 393, 6.4, 429, 0, 27.5, 100, 1, 0, 0, 0],
+    ["9luger", "vihtavuori3n37", 100, "Speer", "HP", 6.4, 398, 7.3, 434, 0, 27.5, 100, 1, 0, 0, 0],
+    ["9luger", "vihtavuorin320", 115, "Barnes", "TAC-XP", 2.8, 264, 3.4, 308, 0, 28.6, 100, 1, 0, 0, 0],
+    ["9luger", "vihtavuorin340", 115, "Barnes", "TAC-XP", 3.5, 279, 4.1, 327, 0, 28.6, 100, 1, 0, 0, 0],
+    ["9luger", "vihtavuori3n37", 115, "Barnes", "TAC-XP", 4.2, 291, 4.8, 333, 0, 28.6, 100, 1, 0, 0, 0],
+    ["9luger", "vihtavuori3n38", 115, "Barnes", "TAC-XP", 4.9, 284, 6.3, 343, 0, 28.6, 100, 1, 1, 0, 0],
+    ["9luger", "vihtavuorin320", 115, "Berry's", "HB RN TP, verkupfert", 4.1, 319, 4.7, 361, 0, 29.0, 100, 1, 0, 0, 0],
+    ["9luger", "vihtavuorin330", 115, "Berry's", "HB RN TP, verkupfert", 4.8, 334, 5.7, 384, 0, 29.0, 100, 1, 0, 0, 0],
+    ["9luger", "vihtavuorin340", 115, "Berry's", "HB RN TP, verkupfert", 5.0, 279, 5.8, 388, 0, 29.0, 100, 1, 0, 0, 0],
+    ["9luger", "vihtavuori3n37", 115, "Berry's", "HB RN TP, verkupfert", 5.6, 341, 6.7, 396, 0, 29.0, 100, 1, 0, 0, 0],
+    ["9luger", "vihtavuori3n38", 115, "Berry's", "HB RN TP, verkupfert", 7.2, 360, 8.7, 427, 0, 29.0, 100, 1, 1, 0, 0],
+    ["9luger", "vihtavuorin310", 115, "CamPro", "FCP RN", 2.9, 254, 3.4, 294, 0, 28.2, 100, 1, 0, 0, 0],
+    ["9luger", "vihtavuorin320", 115, "CamPro", "FCP RN", 3.7, 300, 4.3, 347, 0, 28.2, 100, 1, 0, 0, 0],
+    ["9luger", "vihtavuorin330", 115, "CamPro", "FCP RN", 4.5, 317, 5.1, 366, 0, 28.2, 100, 1, 0, 0, 0],
+    ["9luger", "vihtavuorin340", 115, "CamPro", "FCP RN", 4.5, 322, 5.4, 380, 0, 28.2, 100, 1, 0, 0, 0],
+    ["9luger", "vihtavuorin350", 115, "CamPro", "FCP RN", 5.1, 345, 5.9, 391, 0, 28.2, 100, 1, 0, 0, 0],
+    ["9luger", "vihtavuori3n37", 115, "CamPro", "FCP RN", 5.7, 351, 6.6, 402, 0, 28.2, 100, 1, 0, 0, 0],
+    ["9luger", "vihtavuori3n38", 115, "CamPro", "FCP RN", 6.6, 367, 7.9, 430, 0, 28.2, 100, 1, 0, 0, 0],
+    ["9luger", "vihtavuorin320", 115, "Hornady", "HP-XTP", 4.0, 341, 4.5, 362, 0, 29.0, 100, 1, 0, 0, 0],
+    ["9luger", "vihtavuorin330", 115, "Hornady", "HP-XTP", 4.8, 356, 5.4, 381, 0, 29.0, 100, 1, 0, 0, 0],
+    ["9luger", "vihtavuorin340", 115, "Hornady", "HP-XTP", 5.2, 365, 5.9, 397, 0, 29.0, 100, 1, 0, 0, 0],
+    ["9luger", "vihtavuorin350", 115, "Hornady", "HP-XTP", 5.9, 373, 6.4, 396, 0, 29.0, 100, 1, 0, 0, 0],
+    ["9luger", "vihtavuori3n37", 115, "Hornady", "HP-XTP", 6.0, 370, 6.7, 398, 0, 29.0, 100, 1, 0, 0, 0],
+    ["9luger", "vihtavuorin320", 115, "Lapua", "FMJ-RN", 3.9, 304, 4.5, 341, 0, 29.0, 100, 1, 0, 0, 0],
+    ["9luger", "vihtavuorin330", 115, "Lapua", "FMJ-RN", 4.5, 328, 5.4, 374, 0, 29.0, 100, 1, 0, 0, 0],
+    ["9luger", "vihtavuorin340", 115, "Lapua", "FMJ-RN", 4.8, 344, 5.4, 372, 0, 29.0, 100, 1, 0, 0, 0],
+    ["9luger", "vihtavuorin350", 115, "Lapua", "FMJ-RN", 5.4, 344, 6.5, 394, 0, 29.0, 100, 1, 0, 0, 0],
+    ["9luger", "vihtavuori3n37", 115, "Lapua", "FMJ-RN", 5.6, 344, 6.5, 393, 0, 29.0, 100, 1, 0, 0, 0],
+    ["9luger", "vihtavuorin320", 115, "Lehigh Defense", "Extreme Penetrator", 2.9, 237, 3.4, 276, 0, 27.0, 100, 1, 0, 0, 0],
+    ["9luger", "vihtavuorin330", 115, "Lehigh Defense", "Extreme Penetrator", 3.5, 260, 4.0, 297, 0, 27.0, 100, 1, 1, 0, 0],
+    ["9luger", "vihtavuorin340", 115, "Lehigh Defense", "Extreme Penetrator", 3.5, 256, 4.2, 304, 0, 27.0, 100, 1, 1, 0, 0],
+    ["9luger", "vihtavuorin350", 115, "Lehigh Defense", "Extreme Penetrator", 4.0, 278, 4.5, 307, 0, 27.0, 100, 1, 1, 0, 0],
+    ["9luger", "vihtavuori3n37", 115, "Lehigh Defense", "Extreme Penetrator", 4.3, 241, 5.2, 304, 0, 27.0, 100, 1, 1, 0, 0],
+    ["9luger", "vihtavuorin320", 115, "LOS", "RN", 3.7, 308, 4.3, 349, 0, 28.2, 100, 1, 0, 0, 0],
+    ["9luger", "vihtavuorin330", 115, "LOS", "RN", 4.5, 325, 5.1, 370, 0, 28.2, 100, 1, 0, 0, 0],
+    ["9luger", "vihtavuorin340", 115, "LOS", "RN", 4.5, 323, 5.4, 379, 0, 28.2, 100, 1, 0, 0, 0],
+    ["9luger", "vihtavuorin350", 115, "LOS", "RN", 4.8, 324, 5.7, 383, 0, 28.2, 100, 1, 0, 0, 0],
+    ["9luger", "vihtavuori3n37", 115, "LOS", "RN", 5.4, 325, 6.3, 392, 0, 28.2, 100, 1, 0, 0, 0],
+    ["9luger", "vihtavuorin320", 115, "Sierra", "JHP", 3.4, 280, 4.0, 326, 0, 26.3, 100, 1, 0, 0, 0],
+    ["9luger", "vihtavuorin330", 115, "Sierra", "JHP", 4.0, 300, 4.9, 359, 0, 26.3, 100, 1, 0, 0, 0],
+    ["9luger", "vihtavuorin340", 115, "Sierra", "JHP", 4.0, 298, 4.9, 360, 0, 26.3, 100, 1, 0, 0, 0],
+    ["9luger", "vihtavuori3n37", 115, "Sierra", "JHP", 4.9, 312, 5.7, 362, 0, 26.3, 100, 1, 0, 0, 0],
+    ["9luger", "vihtavuorin320", 115, "UP Bullets", "Brass Solid PCC", 3.1, 238, 3.7, 295, 0, 27.6, 100, 1, 0, 0, 0],
+    ["9luger", "vihtavuorin330", 115, "UP Bullets", "Brass Solid PCC", 3.7, 253, 4.3, 312, 0, 27.6, 100, 1, 0, 0, 0],
+    ["9luger", "vihtavuorin340", 115, "UP Bullets", "Brass Solid PCC", 3.9, 263, 4.5, 311, 0, 27.6, 100, 1, 0, 0, 0],
+    ["9luger", "vihtavuorin350", 115, "UP Bullets", "Brass Solid PCC", 4.2, 274, 4.8, 316, 0, 27.6, 100, 1, 0, 0, 0],
+    ["9luger", "vihtavuori3n37", 115, "UP Bullets", "Brass Solid PCC", 4.6, 261, 5.6, 321, 0, 27.6, 100, 1, 0, 0, 0],
+    ["9luger", "vihtavuori3n38", 115, "UP Bullets", "Brass Solid PCC", 5.6, 287, 6.9, 340, 0, 27.6, 100, 1, 0, 0, 0],
+    ["9luger", "vihtavuorin320", 115, "X-Treme", "RN HPCB, verkupfert", 3.9, 298, 4.6, 346, 0, 29.0, 100, 1, 0, 0, 0],
+    ["9luger", "vihtavuorin330", 115, "X-Treme", "RN HPCB, verkupfert", 4.6, 316, 5.4, 364, 0, 29.0, 100, 1, 0, 0, 0],
+    ["9luger", "vihtavuorin340", 115, "X-Treme", "RN HPCB, verkupfert", 4.6, 315, 5.6, 370, 0, 29.0, 100, 1, 0, 0, 0],
+    ["9luger", "vihtavuorin350", 115, "X-Treme", "RN HPCB, verkupfert", 5.1, 320, 6.2, 378, 0, 29.0, 100, 1, 0, 0, 0],
+    ["9luger", "vihtavuori3n37", 115, "X-Treme", "RN HPCB, verkupfert", 5.4, 321, 6.5, 378, 0, 29.0, 100, 1, 0, 0, 0],
+    ["9luger", "vihtavuori3n38", 115, "X-Treme", "RN HPCB, verkupfert", 6.5, 335, 7.9, 396, 0, 29.0, 100, 1, 0, 0, 0],
+    ["9luger", "vihtavuorin320", 120, "Lapua", "CEPP", 3.7, 298, 4.3, 330, 0, 28.7, 100, 1, 0, 0, 0],
+    ["9luger", "vihtavuorin330", 120, "Lapua", "CEPP", 4.5, 326, 5.1, 360, 0, 28.7, 100, 1, 0, 0, 0],
+    ["9luger", "vihtavuorin340", 120, "Lapua", "CEPP", 4.5, 326, 5.2, 369, 0, 28.7, 100, 1, 0, 0, 0],
+    ["9luger", "vihtavuorin350", 120, "Lapua", "CEPP", 5.2, 340, 5.9, 381, 0, 28.7, 100, 1, 0, 0, 0],
+    ["9luger", "vihtavuori3n37", 120, "Lapua", "CEPP", 5.7, 346, 6.5, 390, 0, 28.7, 100, 1, 0, 0, 0],
+    ["9luger", "vihtavuorin310", 121, "CamPro", "FCP RN", 2.8, 237, 3.2, 289, 0, 28.2, 100, 1, 0, 0, 0],
+    ["9luger", "vihtavuorin320", 121, "CamPro", "FCP RN", 3.5, 291, 4.2, 326, 0, 28.2, 100, 1, 0, 0, 0],
+    ["9luger", "vihtavuorin330", 121, "CamPro", "FCP RN", 4.3, 316, 4.9, 358, 0, 28.2, 100, 1, 0, 0, 0],
+    ["9luger", "vihtavuorin340", 121, "CamPro", "FCP RN", 4.3, 307, 5.1, 362, 0, 28.2, 100, 1, 0, 0, 0],
+    ["9luger", "vihtavuorin350", 121, "CamPro", "FCP RN", 4.8, 321, 5.6, 373, 0, 28.2, 100, 1, 0, 0, 0],
+    ["9luger", "vihtavuori3n37", 121, "CamPro", "FCP RN", 5.2, 321, 6.3, 379, 0, 28.2, 100, 1, 0, 0, 0],
+    ["9luger", "vihtavuori3n38", 121, "CamPro", "FCP RN", 6.5, 356, 7.3, 403, 0, 28.2, 100, 1, 0, 0, 0],
+    ["9luger", "vihtavuorin310", 124, "Alsa Pro", "FMJ", 2.9, 249, 3.4, 287, 0, 29.0, 100, 1, 0, 0, 0],
+    ["9luger", "vihtavuorin320", 124, "Alsa Pro", "FMJ", 3.9, 291, 4.5, 328, 0, 29.0, 100, 1, 0, 0, 0],
+    ["9luger", "vihtavuorin330", 124, "Alsa Pro", "FMJ", 4.5, 304, 5.2, 348, 0, 29.0, 100, 1, 0, 0, 0],
+    ["9luger", "vihtavuorin340", 124, "Alsa Pro", "FMJ", 4.6, 299, 5.4, 353, 0, 29.0, 100, 1, 0, 0, 0],
+    ["9luger", "vihtavuorin350", 124, "Alsa Pro", "FMJ", 4.8, 301, 5.9, 362, 0, 29.0, 100, 1, 0, 0, 0],
+    ["9luger", "vihtavuori3n37", 124, "Alsa Pro", "FMJ", 5.6, 311, 6.5, 361, 0, 29.0, 100, 1, 0, 0, 0],
+    ["9luger", "vihtavuori3n38", 124, "Alsa Pro", "FMJ", 6.3, 320, 7.7, 379, 0, 29.0, 100, 1, 0, 0, 0],
+    ["9luger", "vihtavuorin320", 124, "Berry's", "Hybrid HP, verkupfert", 3.5, 278, 4.3, 329, 0, 28.6, 100, 1, 0, 0, 0],
+    ["9luger", "vihtavuorin330", 124, "Berry's", "Hybrid HP, verkupfert", 4.2, 288, 4.9, 338, 0, 28.6, 100, 1, 0, 0, 0],
+    ["9luger", "vihtavuorin340", 124, "Berry's", "Hybrid HP, verkupfert", 4.2, 297, 4.9, 340, 0, 28.6, 100, 1, 0, 0, 0],
+    ["9luger", "vihtavuori3n37", 124, "Berry's", "Hybrid HP, verkupfert", 4.9, 293, 5.9, 347, 0, 28.6, 100, 1, 0, 0, 0],
+    ["9luger", "vihtavuori3n38", 124, "Berry's", "Hybrid HP, verkupfert", 5.9, 311, 7.1, 363, 0, 28.6, 100, 1, 0, 0, 0],
+    ["9luger", "vihtavuorin310", 124, "CamPro", "FCP RN", 2.6, 212, 3.1, 260, 0, 28.5, 100, 1, 0, 0, 0],
+    ["9luger", "vihtavuorin320", 124, "CamPro", "FCP RN", 3.5, 281, 4.0, 316, 0, 28.5, 100, 1, 0, 0, 0],
+    ["9luger", "vihtavuorin330", 124, "CamPro", "FCP RN", 4.2, 308, 4.8, 347, 0, 28.5, 100, 1, 0, 0, 0],
+    ["9luger", "vihtavuorin340", 124, "CamPro", "FCP RN", 4.3, 313, 4.9, 349, 0, 28.5, 100, 1, 0, 0, 0],
+    ["9luger", "vihtavuorin350", 124, "CamPro", "FCP RN", 4.6, 318, 5.4, 361, 0, 28.5, 100, 1, 0, 0, 0],
+    ["9luger", "vihtavuori3n37", 124, "CamPro", "FCP RN", 5.2, 319, 6.0, 365, 0, 28.5, 100, 1, 0, 0, 0],
+    ["9luger", "vihtavuori3n38", 124, "CamPro", "FCP RN", 6.2, 332, 7.3, 400, 0, 28.5, 100, 1, 0, 0, 0],
+    ["9luger", "vihtavuorin320", 124, "Lapua", "FMJ-RN", 3.4, 290, 4.0, 326, 0, 29.0, 100, 1, 0, 0, 0],
+    ["9luger", "vihtavuorin330", 124, "Lapua", "FMJ-RN", 4.3, 315, 4.9, 359, 0, 29.0, 100, 1, 0, 0, 0],
+    ["9luger", "vihtavuorin340", 124, "Lapua", "FMJ-RN", 4.5, 331, 5.1, 360, 0, 29.0, 100, 1, 0, 0, 0],
+    ["9luger", "vihtavuorin350", 124, "Lapua", "FMJ-RN", 4.9, 341, 5.7, 377, 0, 29.0, 100, 1, 0, 0, 0],
+    ["9luger", "vihtavuori3n37", 124, "Lapua", "FMJ-RN", 5.2, 336, 6.2, 379, 0, 29.0, 100, 1, 0, 0, 0],
+    ["9luger", "vihtavuorin320", 124, "X-Treme", "RN HPCB, verkupfert", 3.7, 279, 4.3, 325, 0, 29.0, 100, 1, 0, 0, 0],
+    ["9luger", "vihtavuorin330", 124, "X-Treme", "RN HPCB, verkupfert", 4.3, 299, 5.1, 345, 0, 29.0, 100, 1, 0, 0, 0],
+    ["9luger", "vihtavuorin340", 124, "X-Treme", "RN HPCB, verkupfert", 4.3, 296, 5.1, 346, 0, 29.0, 100, 1, 0, 0, 0],
+    ["9luger", "vihtavuorin350", 124, "X-Treme", "RN HPCB, verkupfert", 4.8, 305, 5.6, 356, 0, 29.0, 100, 1, 0, 0, 0],
+    ["9luger", "vihtavuori3n37", 124, "X-Treme", "RN HPCB, verkupfert", 5.1, 307, 6.0, 359, 0, 29.0, 100, 1, 0, 0, 0],
+    ["9luger", "vihtavuori3n38", 124, "X-Treme", "RN HPCB, verkupfert", 5.9, 308, 7.4, 372, 0, 29.0, 100, 1, 0, 0, 0],
+    ["9luger", "vihtavuorin320", 124, "Berry's", "HB RN TP, verkupfert", 3.4, 270, 4.1, 326, 0, 29.0, 100, 1, 0, 0, 0],
+    ["9luger", "vihtavuorin340", 124, "Berry's", "HB RN TP, verkupfert", 4.1, 300, 4.9, 352, 0, 29.0, 100, 1, 0, 0, 0],
+    ["9luger", "vihtavuorin350", 124, "Berry's", "HB RN TP, verkupfert", 4.5, 311, 5.2, 358, 0, 29.0, 100, 1, 0, 0, 0],
+    ["9luger", "vihtavuori3n37", 124, "Berry's", "HB RN TP, verkupfert", 4.7, 309, 5.5, 361, 0, 29.0, 100, 1, 0, 0, 0],
+    ["9luger", "vihtavuori3n38", 124, "Berry's", "HB RN TP, verkupfert", 5.8, 328, 6.7, 381, 0, 29.0, 100, 1, 0, 0, 0],
+    ["9luger", "vihtavuorin310", 125, "H&N", "HP HS", 2.6, 248, 3.2, 288, 0, 28.0, 100, 1, 0, 0, 0],
+    ["9luger", "vihtavuorin320", 125, "H&N", "HP HS", 3.5, 287, 4.3, 331, 0, 28.0, 100, 1, 0, 0, 0],
+    ["9luger", "vihtavuorin330", 125, "H&N", "HP HS", 4.3, 313, 5.1, 350, 0, 28.0, 100, 1, 0, 0, 0],
+    ["9luger", "vihtavuorin340", 125, "H&N", "HP HS", 4.3, 304, 5.1, 348, 0, 28.0, 100, 1, 0, 0, 0],
+    ["9luger", "vihtavuorin350", 125, "H&N", "HP HS", 4.6, 305, 5.6, 359, 0, 28.0, 100, 1, 0, 0, 0],
+    ["9luger", "vihtavuori3n37", 125, "H&N", "HP HS", 5.2, 307, 6.3, 363, 0, 28.0, 100, 1, 0, 0, 0],
+    ["9luger", "vihtavuori3n38", 125, "H&N", "HP HS", 6.2, 321, 7.3, 374, 0, 28.0, 100, 1, 0, 0, 0],
+    ["9luger", "vihtavuorin310", 125, "Hornady", "HAP", 2.5, 236, 3.0, 277, 0, 28.0, 100, 1, 0, 0, 0],
+    ["9luger", "vihtavuorin320", 125, "Hornady", "HAP", 3.2, 261, 3.9, 312, 0, 28.0, 100, 1, 0, 0, 0],
+    ["9luger", "vihtavuorin330", 125, "Hornady", "HAP", 3.9, 283, 4.5, 327, 0, 28.0, 100, 1, 0, 0, 0],
+    ["9luger", "vihtavuorin340", 125, "Hornady", "HAP", 3.9, 282, 4.6, 332, 0, 28.0, 100, 1, 0, 0, 0],
+    ["9luger", "vihtavuori3n37", 125, "Hornady", "HAP", 4.6, 289, 5.5, 335, 0, 28.0, 100, 1, 0, 0, 0],
+    ["9luger", "vihtavuorin320", 125, "Sierra", "JHP", 3.2, 273, 3.8, 316, 0, 26.3, 100, 1, 0, 0, 0],
+    ["9luger", "vihtavuorin330", 125, "Sierra", "JHP", 3.9, 288, 4.5, 331, 0, 26.3, 100, 1, 0, 0, 0],
+    ["9luger", "vihtavuorin340", 125, "Sierra", "JHP", 3.7, 281, 4.4, 324, 0, 26.3, 100, 1, 0, 0, 0],
+    ["9luger", "vihtavuori3n37", 125, "Sierra", "JHP", 4.3, 272, 5.2, 328, 0, 26.3, 100, 1, 0, 0, 0],
+    ["9luger", "vihtavuorin310", 135, "CamPro", "FCP RN", 2.3, 173, 2.8, 234, 0, 28.0, 100, 1, 0, 0, 0],
+    ["9luger", "vihtavuorin320", 135, "CamPro", "FCP RN", 3.1, 239, 3.5, 285, 0, 28.0, 100, 1, 0, 0, 0],
+    ["9luger", "vihtavuorin330", 135, "CamPro", "FCP RN", 3.7, 276, 4.3, 318, 0, 28.0, 100, 1, 0, 0, 0],
+    ["9luger", "vihtavuorin340", 135, "CamPro", "FCP RN", 3.7, 269, 4.5, 321, 0, 28.0, 100, 1, 0, 0, 0],
+    ["9luger", "vihtavuorin350", 135, "CamPro", "FCP RN", 4.0, 277, 4.8, 322, 0, 28.0, 100, 1, 0, 0, 0],
+    ["9luger", "vihtavuori3n37", 135, "CamPro", "FCP RN", 4.5, 277, 5.4, 325, 0, 28.0, 100, 1, 0, 0, 0],
+    ["9luger", "vihtavuori3n38", 135, "CamPro", "FCP RN", 5.4, 307, 6.3, 357, 0, 28.0, 100, 1, 0, 0, 0],
+    ["9luger", "vihtavuorin320", 135, "X-Treme", "RNFP, verkupfert", 3.0, 246, 3.7, 298, 0, 28.5, 100, 1, 0, 0, 0],
+    ["9luger", "vihtavuorin330", 135, "X-Treme", "RNFP, verkupfert", 3.5, 270, 4.3, 320, 0, 28.5, 100, 1, 0, 0, 0],
+    ["9luger", "vihtavuorin340", 135, "X-Treme", "RNFP, verkupfert", 3.7, 277, 4.4, 329, 0, 28.5, 100, 1, 0, 0, 0],
+    ["9luger", "vihtavuori3n37", 135, "X-Treme", "RNFP, verkupfert", 4.3, 286, 5.2, 338, 0, 28.5, 100, 1, 0, 0, 0],
+    ["9luger", "vihtavuori3n38", 135, "X-Treme", "RNFP, verkupfert", 5.1, 295, 6.1, 351, 0, 28.5, 100, 1, 0, 0, 0],
+    ["9luger", "vihtavuorin310", 140, "Alsa Pro", "RN", 2.3, 223, 2.7, 253, 0, 29.0, 100, 1, 0, 0, 0],
+    ["9luger", "vihtavuorin320", 140, "Alsa Pro", "RN", 2.9, 247, 3.5, 287, 0, 29.0, 100, 1, 0, 0, 0],
+    ["9luger", "vihtavuorin330", 140, "Alsa Pro", "RN", 3.5, 267, 4.2, 308, 0, 29.0, 100, 1, 0, 0, 0],
+    ["9luger", "vihtavuorin340", 140, "Alsa Pro", "RN", 3.5, 274, 4.0, 301, 0, 29.0, 100, 1, 0, 0, 0],
+    ["9luger", "vihtavuorin350", 140, "Alsa Pro", "RN", 3.9, 272, 4.6, 316, 0, 29.0, 100, 1, 0, 0, 0],
+    ["9luger", "vihtavuori3n37", 140, "Alsa Pro", "RN", 4.2, 271, 4.9, 317, 0, 29.0, 100, 1, 0, 0, 0],
+    ["9luger", "vihtavuorin310", 145, "H&N", "RN HS", 2.6, 242, 3.3, 279, 0, 29.0, 100, 1, 0, 0, 0],
+    ["9luger", "vihtavuorin320", 145, "H&N", "RN HS", 3.1, 253, 3.8, 295, 0, 29.0, 100, 1, 0, 0, 0],
+    ["9luger", "vihtavuorin330", 145, "H&N", "RN HS", 4.0, 283, 4.6, 322, 0, 29.0, 100, 1, 0, 0, 0],
+    ["9luger", "vihtavuorin340", 145, "H&N", "RN HS", 4.1, 288, 4.7, 322, 0, 29.0, 100, 1, 0, 0, 0],
+    ["9luger", "vihtavuorin320", 147, "Berry's", "Hybrid HP, verkupfert", 2.8, 235, 3.4, 276, 0, 27.5, 100, 1, 0, 0, 0],
+    ["9luger", "vihtavuorin330", 147, "Berry's", "Hybrid HP, verkupfert", 3.4, 253, 4.0, 292, 0, 27.5, 100, 1, 0, 0, 0],
+    ["9luger", "vihtavuorin340", 147, "Berry's", "Hybrid HP, verkupfert", 3.4, 256, 4.0, 293, 0, 27.5, 100, 1, 0, 0, 0],
+    ["9luger", "vihtavuori3n37", 147, "Berry's", "Hybrid HP, verkupfert", 4.0, 252, 4.9, 305, 0, 27.5, 100, 1, 0, 0, 0],
+    ["9luger", "vihtavuorin320", 147, "CamPro", "FCP RNFP", 2.6, 210, 3.1, 253, 0, 27.6, 100, 1, 0, 0, 0],
+    ["9luger", "vihtavuorin330", 147, "CamPro", "FCP RNFP", 3.2, 242, 3.9, 285, 0, 27.6, 100, 1, 0, 0, 0],
+    ["9luger", "vihtavuorin340", 147, "CamPro", "FCP RNFP", 3.4, 245, 4.0, 289, 0, 27.6, 100, 1, 0, 0, 0],
+    ["9luger", "vihtavuorin350", 147, "CamPro", "FCP RNFP", 3.5, 236, 4.3, 296, 0, 27.6, 100, 1, 0, 0, 0],
+    ["9luger", "vihtavuori3n37", 147, "CamPro", "FCP RNFP", 4.2, 252, 4.9, 298, 0, 27.6, 100, 1, 0, 0, 0],
+    ["9luger", "vihtavuori3n38", 147, "CamPro", "FCP RNFP", 5.1, 288, 5.9, 323, 0, 27.6, 100, 1, 1, 0, 0],
+    ["9luger", "vihtavuorin320", 147, "Hornady", "HP/XTP", 3.1, 239, 3.9, 298, 0, 29.0, 100, 1, 0, 0, 0],
+    ["9luger", "vihtavuorin330", 147, "Hornady", "HP/XTP", 3.9, 294, 4.3, 315, 0, 29.0, 100, 1, 0, 0, 0],
+    ["9luger", "vihtavuorin340", 147, "Hornady", "HP/XTP", 3.9, 289, 4.3, 309, 0, 29.0, 100, 1, 0, 0, 0],
+    ["9luger", "vihtavuorin350", 147, "Hornady", "HP/XTP", 4.5, 302, 5.0, 326, 0, 29.0, 100, 1, 0, 0, 0],
+    ["9luger", "vihtavuori3n37", 147, "Hornady", "HP/XTP", 4.7, 298, 5.1, 321, 0, 29.0, 100, 1, 0, 0, 0],
+    ["9luger", "vihtavuorin105", 147, "Hornady", "HP/XTP", 6.1, 317, 6.4, 338, 0, 29.0, 100, 1, 0, 0, 0],
+    ["9luger", "vihtavuorin310", 147, "X-Treme", "RN Heavy Plate", 2.3, 209, 2.8, 249, 0, 29.4, 100, 1, 0, 0, 0],
+    ["9luger", "vihtavuorin320", 147, "X-Treme", "RN Heavy Plate", 3.1, 247, 3.7, 289, 0, 29.4, 100, 1, 0, 0, 0],
+    ["9luger", "vihtavuorin330", 147, "X-Treme", "RN Heavy Plate", 3.6, 262, 4.4, 308, 0, 29.4, 100, 1, 0, 0, 0],
+    ["9luger", "vihtavuorin340", 147, "X-Treme", "RN Heavy Plate", 3.8, 263, 4.5, 309, 0, 29.4, 100, 1, 0, 0, 0],
+    ["9luger", "vihtavuorin330", 150, "Lapua", "CEPP", 3.5, 264, 3.8, 283, 0, 28.7, 100, 1, 0, 0, 0],
+    ["9luger", "vihtavuorin340", 150, "Lapua", "CEPP", 3.8, 275, 4.1, 294, 0, 28.7, 100, 1, 0, 0, 0],
+    ["9luger", "vihtavuorin350", 150, "Lapua", "CEPP", 4.2, 285, 4.6, 304, 0, 28.7, 100, 1, 0, 0, 0],
+    ["9luger", "vihtavuori3n37", 150, "Lapua", "CEPP", 4.2, 275, 4.7, 298, 0, 28.7, 100, 1, 0, 0, 0],
+    ["9luger", "vihtavuorin320", 165, "X-Treme", "RN HP, verkupfert", 2.6, 211, 3.1, 250, 0, 28.7, 100, 1, 0, 0, 0],
+    ["9luger", "vihtavuorin330", 165, "X-Treme", "RN HP, verkupfert", 3.0, 224, 3.5, 264, 0, 28.7, 100, 1, 0, 0, 0],
+    ["9luger", "vihtavuorin340", 165, "X-Treme", "RN HP, verkupfert", 3.0, 227, 3.6, 265, 0, 28.7, 100, 1, 0, 0, 0],
+    ["9luger", "vihtavuorin350", 165, "X-Treme", "RN HP, verkupfert", 3.4, 233, 4.0, 275, 0, 28.7, 100, 1, 0, 0, 0],
+    ["9luger", "vihtavuori3n37", 165, "X-Treme", "RN HP, verkupfert", 3.5, 234, 4.3, 277, 0, 28.7, 100, 1, 0, 0, 0],
+    ["9luger", "vihtavuori3n38", 165, "X-Treme", "RN HP, verkupfert", 4.4, 246, 5.4, 299, 0, 28.7, 100, 1, 0, 0, 0],
+    ["9luger", "vihtavuorin105", 165, "X-Treme", "RN HP, verkupfert", 5.1, 272, 6.0, 311, 0, 28.7, 100, 1, 0, 0, 0]
+  ];
+
   /* ================= Bausteine ================= */
   const sec = (t, extra) => '<div class="sec-h"><h3>' + esc(t) + '</h3>' + (extra || '') + '</div>';
+  /* Aufklappbarer Abschnitt in Detailansichten: alles bis zum nächsten Abschnitt klappt mit ein. foldify() in drawSheet baut daraus <details>. */
+  const secF = (t, extra) => '<!--fold:' + esc(t) + '--><summary class="sec-h fold-h"><h3>' + esc(t) + '</h3>' + (extra || '') + '<svg class="fold-ch" viewBox="0 0 24 24" aria-hidden="true"><path d="M6 9l6 6 6-6"/></svg></summary>';
+  function foldify(h) {
+    if (h.indexOf('<!--fold:') < 0) return h;
+    const re = /<div class="sec-h">|<!--fold:[^>]*?-->/g, idx = [];
+    let m;
+    while ((m = re.exec(h))) idx.push(m.index);
+    let out = h.slice(0, idx[0]);
+    idx.forEach((s, i) => {
+      let seg = h.slice(s, i + 1 < idx.length ? idx[i + 1] : h.length);
+      const fm = seg.match(/^<!--fold:([^>]*?)-->/);
+      if (!fm) { out += seg; return; }
+      seg = seg.slice(fm[0].length);
+      const j = seg.indexOf('</summary>') + 10;
+      out += '<details class="fold" data-fold="' + fm[1] + '"' + (UI.folds && (UI.folds[fm[1]] || UI.folds['*']) ? ' open' : '') + '>' + seg.slice(0, j) + '<div class="fold-b">' + seg.slice(j) + '</div></details>';
+    });
+    return out;
+  }
+  document.addEventListener('toggle', (ev) => { const d = ev.target; if (d && d.matches && d.matches('details.fold')) { UI.folds = UI.folds || {}; UI.folds[d.dataset.fold] = d.open; } }, true);
   const emptyHTML = (icon, title, text, btns) => '<div class="card empty"><div class="ico acc">' + icon + '</div><h4>' + esc(title) + '</h4><p>' + esc(text) + '</p>' + (btns ? '<div class="btns">' + btns + '</div>' : '') + '</div>';
   const segHTML = (key, opts, cls) => '<div class="seg' + (cls ? ' ' + cls : '') + '" role="tablist">' + opts.map((o) => '<button type="button" role="tab" aria-selected="' + (UI[key] === o[0]) + '" data-act="seg:' + key + ':' + o[0] + '">' + esc(o[1]) + '</button>').join('') + '</div>';
   const hbtn = (act, icon, label, acc) => '<button type="button" class="ibtn' + (acc ? ' acc' : '') + '" data-act="' + act + '" aria-label="' + esc(label) + '">' + icon + '</button>';
@@ -1120,7 +2002,7 @@
       '</div>' + (opt.steps ? '<div class="steps-bar" data-steps></div>' : '') + '</header><div class="sheet-bd"></div></section>';
     document.body.appendChild(wrap);
     const entry = { wrap, opt, el: wrap.querySelector('.sheet-bd') };
-    entry.draw = () => { entry.el.innerHTML = opt.render(entry); if (opt.mount && !entry.mounted) { entry.mounted = true; opt.mount(entry.el, entry); } };
+    entry.draw = () => { entry.el.innerHTML = foldify(opt.render(entry)); if (opt.mount && !entry.mounted) { entry.mounted = true; opt.mount(entry.el, entry); } };
     entry.setNav = (left, right) => {
       const lb = wrap.querySelector('[data-sheet="left"]'), rb = wrap.querySelector('[data-sheet="right"]');
       if (left != null) lb.textContent = left;
@@ -1414,7 +2296,7 @@
     training: () => hbtn('search', I.search, 'Suchen') + (UI.trainSeg === 'groups' ? hbtn('newGrp', I.plus, 'Neues Trefferbild', true) : hbtn('newSes', I.plus, 'Neuer Termin', true)),
     waffen: () => hbtn('search', I.search, 'Suchen') + (UI.waffenSeg === 'kits' ? hbtn('newKit', I.plus, 'Neue Ausstattung', true) : hbtn('newGun', I.plus, 'Neue Waffe', true)),
     lager: () => hbtn('search', I.search, 'Suchen') + (UI.lagerSeg === 'comp' ? hbtn('newComp', I.plus, 'Neue Komponente', true) : hbtn('newAmmo', I.plus, 'Neue Munitionssorte', true)),
-    laden: () => hbtn('search', I.search, 'Suchen') + (UI.ladenSeg === 'chrono' ? hbtn('newChr', I.plus, 'Neue Chrono-Messung', true) : UI.ladenSeg === 'brass' ? hbtn('newBrass', I.plus, 'Neue Hülsen-Charge', true) : hbtn('newLoad', I.plus, 'Neue Ladung', true))
+    laden: () => hbtn('search', I.search, 'Suchen') + (UI.ladenSeg === 'chrono' ? hbtn('newChr', I.plus, 'Neue Chrono-Messung', true) : UI.ladenSeg === 'brass' ? hbtn('newBrass', I.plus, 'Neue Hülsen-Charge', true) : UI.ladenSeg === 'calc' ? hbtn('newCalc', I.plus, 'Neue Rechnung', true) : hbtn('newLoad', I.plus, 'Neue Ladung', true))
   };
 
   function renderView() {
@@ -1433,9 +2315,9 @@
     if (runsOf(s).length) extra.push(plural(runsOf(s).length, 'Lauf', 'Läufe'));
     const mal = sum(sesGuns(s), malCount);
     if (mal) extra.push(plural(mal, 'Störung', 'Störungen'));
-    const sub = [s.place, gl.join(', ')].concat(extra).filter(Boolean).join(' · ');
+    const sub = [gl.join(', '), s.place].concat(extra).filter(Boolean).join(' · ');
     return '<button type="button" class="row" data-act="showSes:' + esc(s.id) + '"><div class="dbox"><b>' + (validDate(s.date) ? d.getDate() : '?') + '</b><span>' + (validDate(s.date) ? (monthLabel ? MON[d.getMonth()] : WD[d.getDay()]) : '') + '</span></div>' +
-      '<div class="main"><div class="t tf"><span>' + esc(s.disc || s.kind || 'Termin') + '</span>' + (s.kind === 'Match' ? '<span class="chip acc">Match</span>' : '') + (perfData().pbSes.has(s.id) ? '<span class="chip ok">Bestzeit</span>' : '') + '</div><div class="s">' + esc(sub || (s.kind || 'Training')) + '</div></div>' +
+      '<div class="main"><div class="t tf"><span>' + esc(s.disc || s.kind || 'Termin') + '</span>' + (s.kind === 'Match' ? '<span class="chip acc">Match</span>' : '') + (perfData().pbSes.has(s.id) ? '<span class="chip ok ico-chip" title="Bestzeit" aria-label="Bestzeit">' + I.trophy + '</span>' : '') + '</div><div class="s">' + esc(sub || (s.kind || 'Training')) + '</div></div>' +
       '<div class="end"><div class="v">' + n0(sesRounds(s)) + '</div><div class="vs">Schuss</div></div>' + I.chev + '</button>';
   }
   function alertRow(x) {
@@ -1472,8 +2354,9 @@
       '</div></div><div class="wrap">' +
       '<button type="button" class="search search-btn" data-act="search"><span>' + I.search + '</span><em>Suchen in Waffen, Munition, Ladungen …</em></button>';
 
-    if (IS_IOS && !STANDALONE && !UI.hideInstall) {
-      h += '<div class="note plain" style="margin-top:16px"><span class="ico">' + I.phone + '</span><div style="flex:1"><b>Als App installieren</b>In Safari unten auf Teilen tippen, dann „Zum Home-Bildschirm“. Danach startet das Schützenbuch wie jede andere App.</div><button type="button" class="xbtn" data-act="hideInstall" aria-label="Hinweis ausblenden">' + I.x + '</button></div>';
+    if ((IS_IOS || IS_ANDROID) && !STANDALONE && !UI.hideInstall) {
+      const how = IS_IOS ? 'In Safari unten auf Teilen tippen, dann „Zum Home-Bildschirm“.' : window.__bip ? 'Ein Tipp genügt, Chrome legt das Symbol auf den Startbildschirm.' : 'In Chrome oben rechts auf ⋮ tippen, dann „App installieren“ oder „Zum Startbildschirm hinzufügen“.';
+      h += '<div class="note plain" style="margin-top:16px"><span class="ico">' + I.phone + '</span><div style="flex:1"><b>Als App installieren</b>' + how + ' Danach startet das Schützenbuch wie jede andere App.' + (window.__bip ? '<div style="margin-top:10px"><button type="button" class="btn sm" data-act="installApp">Installieren</button></div>' : '') + '</div><button type="button" class="xbtn" data-act="hideInstall" aria-label="Hinweis ausblenden">' + I.x + '</button></div>';
     }
     if (fresh) {
       h += sec('Los geht’s') + '<div class="group">' +
@@ -1491,7 +2374,7 @@
       al.sort((a, b) => b.v - a.v);
       h += sec('Wartung', al.length ? '<a class="link" href="#waffen">Alle Waffen</a>' : '');
       h += al.length
-        ? '<div class="group">' + al.slice(0, 6).map(alertRow).join('') + '</div>' + (al.length > 6 ? note('Weitere ' + (al.length - 6) + ' Hinweise bei den Waffen.') : '')
+        ? '<div class="group">' + al.slice(0, 3).map(alertRow).join('') + '</div>' + (al.length > 3 ? note('Weitere ' + (al.length - 3) + ' Hinweise bei den Waffen.') : '')
         : '<div class="group"><div class="row"><span class="ico ok">' + I.check + '</span><div class="main"><div class="t">Alles im grünen Bereich</div><div class="s">Keine Wartung fällig</div></div></div></div>';
     }
 
@@ -1515,16 +2398,19 @@
     if (low.length) {
       h += sec('Vorrat knapp') + '<div class="group">' + low.map((a) => '<button type="button" class="row" data-act="showAmmo:' + esc(a.id) + '"><span class="ico warn">' + I.box + '</span><div class="main"><div class="t">' + esc(a.name) + '</div><div class="s">Minimum ' + n0(a.min) + ' Stk</div></div><div class="end"><div class="v c-bad">' + n0(ammoStock(a)) + '</div><div class="vs">Stk</div></div>' + I.chev + '</button>').join('') + '</div>';
     }
-    if (sorted.length) h += sec('Letzte Termine', '<a class="link" href="#training">Alle</a>') + '<div class="group">' + sorted.slice(0, 5).map((s) => sesRow(s, true)).join('') + '</div>';
+    if (sorted.length) h += sec('Letzte Termine', '<a class="link" href="#training">Alle</a>') + '<div class="group">' + sorted.slice(0, 3).map((s) => sesRow(s, true)).join('') + '</div>';
 
     // Leistung: zuletzt trainierte Drills mit Bestzeit
-    const pd3 = perfData().drills.slice(0, 3);
+    const pd3 = perfData().drills.slice(0, 2);
+    h += expHomeRow();
     if (pd3.length) h += sec('Leistung', '<button type="button" class="link" data-act="perfOpen">Alle Drills</button>') + '<div class="group">' + pd3.map(drillRow).join('') + '</div>';
 
     if (M.size) {
       const ch = changesSinceExport();
       const lvl = !META.lastExport ? 'bad' : ch ? 'warn' : 'ok';
-      h += sec('Sicherung') + '<div class="group"><button type="button" class="row" data-act="settings"><span class="ico ' + lvl + '">' + I.up + '</span><div class="main"><div class="t">' + (META.lastExport ? 'In iCloud gesichert ' + relTime(META.lastExport) : 'Noch nicht gesichert') + '</div><div class="s">' + (ch ? plural(ch, 'Änderung', 'Änderungen') + ' seitdem' : 'Alles gesichert') + '</div></div>' + I.chev + '</button></div>';
+      /* Sicherung nur zeigen, wenn sie gebraucht wird: nie gesichert, viele Änderungen oder länger als eine Woche her. */
+      const due = lvl === 'bad' || (lvl === 'warn' && (ch >= 10 || Date.now() - META.lastExport > 7 * 864e5));
+      if (due) h += sec('Sicherung') + '<div class="group"><button type="button" class="row" data-act="settings"><span class="ico ' + lvl + '">' + I.up + '</span><div class="main"><div class="t">' + (META.lastExport ? 'In ' + (IS_ANDROID ? 'Google Drive' : 'iCloud') + ' gesichert ' + relTime(META.lastExport) : 'Noch nicht gesichert') + '</div><div class="s">' + (ch ? plural(ch, 'Änderung', 'Änderungen') + ' seitdem' : 'Alles gesichert') + '</div></div>' + I.chev + '</button></div>';
     }
     return h + '</div>';
   };
@@ -1596,15 +2482,16 @@
     let h = '<div style="height:16px"></div>';
     gs.forEach((g) => {
       const gr = gunRounds(g);
-      const ps = partsOf(g).map((p) => ({ p, st: partState(p, gr) })).sort((a, b) => b.st.v - a.st.v);
+      const ps = partsOf(g).map((p) => ({ p, st: partState(p, gr, gunFrom(g)) })).sort((a, b) => b.st.v - a.st.v);
       const al = gunAlerts(g);
       const bad = al.filter((x) => x.lvl === 'bad').length, warn = al.filter((x) => x.lvl === 'warn').length;
       const chip = bad ? '<span class="chip bad">' + bad + ' fällig</span>' : warn ? '<span class="chip warn">' + warn + ' bald fällig</span>' : ps.length ? '<span class="chip ok">Wartung in Ordnung</span>' : '<span class="chip">Keine Wartungsteile</span>';
       const kits = gunKits(g.id).filter((k) => k.cat !== 'Magazin');
       const ph = photosOf(g.id)[0];
       h += '<button type="button" class="gcard" data-act="showGun:' + esc(g.id) + '"><div class="gc-top">' + (ph ? '<img class="gc-img" src="' + esc(ph.thumb || ph.data) + '" alt="">' : '') + '<div style="min-width:0;flex:1"><div class="gc-n">' + esc(g.name) + '</div><div class="gc-m">' + esc([g.kind, g.cal].filter(Boolean).join(' · ')) + '</div></div><div class="gc-r"><b>' + n0(gr) + '</b><span>Schuss</span></div></div>' +
-        (ps.length ? '<div class="gc-parts">' + ps.slice(0, 3).map((x) => '<div class="gc-p"><span>' + esc(x.p.name) + '</span><span>' + esc(String(x.st.rest).replace(' oder noch ', ' · ')) + '</span>' + progHTML(x.st.v, x.st.lvl) + '</div>').join('') + '</div>' : '') +
-        '<div class="gc-foot">' + chip + kits.map((k) => '<span class="chip">' + I[KIT_ICON[k.cat]] + esc(k.name) + '</span>').join('') + '</div></button>';
+        /* Nur der dringendste Wartungspunkt mit Balken, der Rest steht in der Detailansicht. */
+        (ps.length ? '<div class="gc-parts">' + ps.slice(0, 1).map((x) => '<div class="gc-p"><span>' + esc(x.p.name) + '</span><span>' + esc(String(x.st.rest).replace(' oder noch ', ' · ')) + '</span>' + progHTML(x.st.v, x.st.lvl) + '</div>').join('') + '</div>' : '') +
+        '<div class="gc-foot">' + chip + (ps.length > 1 ? '<span class="gc-more">+' + (ps.length - 1) + ' weitere Punkte</span>' : '') + (kits.length ? '<span class="gc-more">' + kits.map((k) => I[KIT_ICON[k.cat]]).join('') + '</span>' : '') + '</div></button>';
     });
     h += note('Vorbelegte Wartungsintervalle sind Startwerte. Bitte mit den Angaben des Herstellers abgleichen.');
     return h;
@@ -1646,7 +2533,7 @@
     let h = sec('Bestand nach Kaliber') + '<div class="tiles t2">' + Array.from(byCal).map((x) => '<div class="tile' + (x[1] < 0 ? ' bad' : '') + '"><b>' + n0(x[1]) + '</b><span>' + esc(x[0]) + '</span></div>').join('') + '</div>';
     h += sec('Sorten') + '<div class="group">' + as.map((a) => {
       const st = ammoStock(a), low = +a.min > 0 && st < +a.min, uc = unitCost(a);
-      return '<button type="button" class="row" data-act="showAmmo:' + esc(a.id) + '"><div class="main"><div class="t">' + esc(a.name) + '</div><div class="s">' + esc([a.cal, a.kind, uc != null ? eur(uc) + ' pro Schuss' : ''].filter(Boolean).join(' · ')) + '</div></div><div class="end"><div class="v' + (low || st < 0 ? ' c-bad' : '') + '">' + n0(st) + '</div><div class="vs">' + (low ? 'unter Minimum' : 'Stk') + '</div></div>' + I.chev + '</button>';
+      return '<button type="button" class="row" data-act="showAmmo:' + esc(a.id) + '"><div class="main"><div class="t">' + esc(a.name) + '</div><div class="s">' + esc([a.cal, a.kind, uc != null ? eur(uc) + '/Schuss' : ''].filter(Boolean).join(' · ')) + '</div></div><div class="end"><div class="v' + (low || st < 0 ? ' c-bad' : '') + '">' + n0(st) + '</div><div class="vs">' + (low ? 'unter Minimum' : 'Stk') + '</div></div>' + I.chev + '</button>';
     }).join('') + '</div>';
     return h;
   }
@@ -1667,13 +2554,16 @@
 
   /* ---------- Wiederladen ---------- */
   VIEW.laden = () => {
-    let h = '<div class="band"><div class="wrap">' + segHTML('ladenSeg', [['loads', 'Ladungen'], ['chrono', 'Chrono'], ['brass', 'Hülsen']]) + '</div></div><div class="wrap">';
+    let h = '<div class="band"><div class="wrap">' + segHTML('ladenSeg', [['loads', 'Ladungen'], ['calc', 'Rechner'], ['chrono', 'Chrono'], ['brass', 'Hülsen']], 'fit') + '</div></div><div class="wrap">';
     if (UI.ladenSeg === 'chrono') h += chronoView();
     else if (UI.ladenSeg === 'brass') h += brassView();
+    else if (UI.ladenSeg === 'calc') h += calcView();
     else h += loadsView();
     return h + '</div>';
   };
-  const SAFETY = '<div class="note" style="margin-top:16px"><span class="ico">' + I.warn + '</span><div><b>Nur geprüfte Ladedaten</b>Werte ausschließlich aus aktuellen Ladetabellen der Hersteller übernehmen und mit der Startladung beginnen. Die App rechnet keine Ladungen aus, sie dokumentiert nur.</div></div>';
+  /* Sicherheitshinweis: Kernsatz immer sichtbar, Erklärung zum Aufklappen. */
+  const safeNote = (t, d) => '<details class="note safe" style="margin-top:16px"><summary><span class="ico">' + I.warn + '</span><b>' + t + '</b>' + svgI('<path d="M6 9l6 6 6-6"/>') + '</summary><p>' + d + '</p></details>';
+  const SAFETY = safeNote('Nur nach Herstellerdaten laden, mit der Startladung beginnen', 'Werte ausschließlich aus aktuellen Ladetabellen der Hersteller übernehmen und die Maximalladung nie überschreiten. Der Rechner zeigt Tendenzen, er liefert keine Ladeangaben.');
   function loadsView() {
     const ls = live('load').sort((a, b) => loadName(a).localeCompare(loadName(b), 'de'));
     let h = SAFETY;
@@ -1733,7 +2623,7 @@
         '<div class="fld"><label>Munition</label><div class="ctl"><select data-ra aria-label="Munition">' + optsHTML(ammoOpts(), r.aid, '– gelöschte Munition –') + '</select></div></div>' +
         '<div class="fld" data-magfld' + (mo.length > 1 ? '' : ' hidden') + '><label>Magazine</label><div class="ctl"><select data-rm aria-label="Magazine">' + optsHTML(mo, r.mid, '– gelöschtes Set –') + '</select></div></div>' +
         '<div class="fld"><label>Schuss</label><div class="ctl"><input data-rr type="text" inputmode="numeric" autocomplete="off" placeholder="0" aria-label="Schuss" value="' + esc(r.rounds == null ? '' : r.rounds) + '"></div>' +
-        '<div class="chips">' + [10, 25, 50, 100].map((n) => '<button type="button" class="chip-btn" data-addr="' + n + '">+' + n + '</button>').join('') + '<button type="button" class="chip-btn" data-addr="0">Leeren</button></div></div>' +
+        '<div class="chips">' + [10, 25, 50, 100].map((n) => '<button type="button" class="chip-btn" data-addr="' + n + '">+' + n + '</button>').join('') + '<button type="button" class="chip-btn" data-addr="0">Leeren</button></div><p class="stockhint" data-sh></p></div>' +
         '<details class="mal"' + (mc ? ' open' : '') + '><summary>Störungen <b data-malsum>' + (mc ? mc : 'keine') + '</b></summary><div class="mal-list">' +
         MAL.map((m) => '<div class="mal-r"><span>' + esc(m[1]) + '</span><button type="button" class="cnt" data-malm="' + m[0] + '" aria-label="' + esc(m[1]) + ' weniger">' + I.minus + '</button><b data-malv="' + m[0] + '">' + (+mal[m[0]] || 0) + '</b><button type="button" class="cnt" data-malp="' + m[0] + '" aria-label="' + esc(m[1]) + ' mehr">' + I.plus + '</button></div>').join('') +
         '</div></details></div>';
@@ -1744,7 +2634,7 @@
         { fields: [{ k: 'date', l: 'Datum', type: 'date', req: 1 }, { k: 'kind', l: 'Art', type: 'seg', opts: ['Training', 'Match', 'Vereinsabend'] }] },
         { fields: [{ k: 'disc', l: 'Disziplin', type: 'select', opts: discOpts() }, { k: 'place', l: 'Ort / Stand', ph: 'z. B. Vereinsstand', chips: recentPlaces(4) }] },
         { h: 'Waffen und Munition', html: '<div data-rows>' + rows.map(rowHTML).join('') + '</div><button type="button" class="add-row" data-addrow>' + I.plus + ' Weitere Waffe</button>', foot: 'Die gewählte Munition wird automatisch vom Lagerbestand abgezogen. Störungen zählen in die Zuverlässigkeit der Waffe.' },
-        { h: 'Notizen', fields: [{ k: 'score', l: 'Ergebnis / Platzierung', ph: 'optional' }, { k: 'notes', l: 'Notizen', type: 'textarea', ph: 'Was lief gut, was willst du üben?' }] }
+        { h: 'Notizen', fields: [{ k: 'score', l: 'Ergebnis / Platzierung', ph: 'optional' }, { k: 'fee', l: 'Kosten', type: 'num', min: 0, unit: '€', chips: Array.from(new Set(live('ses').filter((x) => +x.fee > 0).sort((a, b) => String(b.date).localeCompare(String(a.date))).map((x) => fmtIn(+x.fee)))).slice(0, 3), hint: 'Standgebühr oder Startgeld, zählt in die Ausgaben.' }, { k: 'notes', l: 'Notizen', type: 'textarea', ph: 'Was lief gut, was willst du üben?' }] }
       ],
       values: base,
       onDelete: isNew ? null : () => removeRec(s.id, 'Termin gelöscht'),
@@ -1761,11 +2651,28 @@
           sel.innerHTML = optsHTML(mo, keep || (mo.length === 2 ? mo[1][0] : ''), '– gelöschtes Set –');
           row.querySelector('[data-magfld]').hidden = mo.length < 2;
         };
+        /* Bestand je Munitionssorte live anzeigen. Beim Bearbeiten zählt der bisherige Verbrauch dieses Termins zurück. */
+        const own = {};
+        if (!isNew) sesGuns(s).forEach((x) => { if (x.aid) own[x.aid] = (own[x.aid] || 0) + (+x.rounds || 0); });
+        const stockHints = () => {
+          const want = {};
+          const rs = $$('[data-row]', box);
+          rs.forEach((r) => { const a = r.querySelector('[data-ra]').value, n = parseNum(r.querySelector('[data-rr]').value, true); if (a && typeof n === 'number' && n > 0) want[a] = (want[a] || 0) + n; });
+          rs.forEach((r) => {
+            const el = r.querySelector('[data-sh]'), a = G(r.querySelector('[data-ra]').value);
+            if (!a) { el.textContent = ''; el.className = 'stockhint'; return; }
+            const st = ammoStock(a) + (own[a.id] || 0), w = want[a.id] || 0, rest = st - w;
+            el.className = 'stockhint' + (w && rest < 0 ? ' warn' : '');
+            el.textContent = 'Im Lager ' + n0(st) + (w ? (rest < 0 ? ' · ' + n0(-rest) + ' mehr als vorhanden, Bestand wird negativ' : ' · danach ' + n0(rest)) : '');
+          });
+        };
         renum();
+        stockHints();
+        root.addEventListener('input', (ev) => { if (ev.target.closest('[data-rr]')) stockHints(); });
         root.addEventListener('click', (ev) => {
           if (ev.target.closest('[data-addrow]')) { box.insertAdjacentHTML('beforeend', rowHTML({ gid: '', aid: '', rounds: null, mid: '', mal: {} })); renum(); return; }
           const rm = ev.target.closest('[data-rmrow]');
-          if (rm) { rm.closest('[data-row]').remove(); renum(); return; }
+          if (rm) { rm.closest('[data-row]').remove(); renum(); stockHints(); return; }
           const ch = ev.target.closest('[data-addr]');
           if (ch) {
             const inp = ch.closest('.fld').querySelector('[data-rr]');
@@ -1773,6 +2680,7 @@
             const cur = parseNum(inp.value, true);
             inp.value = add === 0 ? '' : String((typeof cur === 'number' && !Number.isNaN(cur) ? cur : 0) + add);
             ch.closest('.fld').classList.remove('invalid');
+            stockHints();
             return;
           }
           const mb = ev.target.closest('[data-malm],[data-malp]');
@@ -1786,12 +2694,14 @@
           }
         });
         root.addEventListener('change', (ev) => {
+          if (ev.target.closest('[data-ra]')) { stockHints(); return; }
           const sg = ev.target.closest('[data-rg]');
           if (!sg) return;
           const row = sg.closest('[data-row]');
           const sa = row.querySelector('[data-ra]');
           if (!sa.value && sg.value) { const a = lastAmmoFor(sg.value); if (a) sa.value = a; }
           setMags(row, sg.value, '');
+          stockHints();
         });
       },
       onSave(v, root) {
@@ -1809,7 +2719,7 @@
           if (gid || aid || rv) out.push({ gid, aid, rounds: rv || 0, mid, mal });
         });
         if (bad) { const f = bad.querySelector('[data-rr]').closest('.fld'); f.classList.add('invalid'); f.scrollIntoView({ block: 'center', behavior: 'smooth' }); toast('Schuss muss eine ganze Zahl sein'); return false; }
-        const rec = Object.assign(isNew ? { t: 'ses', runs: [] } : clone(s), { date: v.date, kind: v.kind || 'Training', disc: v.disc, place: v.place, score: v.score, notes: v.notes, guns: out });
+        const rec = Object.assign(isNew ? { t: 'ses', runs: [] } : clone(s), { date: v.date, kind: v.kind || 'Training', disc: v.disc, place: v.place, score: v.score, fee: v.fee || null, notes: v.notes, guns: out });
         const before = isNew ? dueSet() : null;
         save(rec).then(() => {
           if (!isNew) { toast('Termin aktualisiert'); return; }
@@ -1832,9 +2742,9 @@
         const runs = runsOf(s);
         const d = pd(s.date);
         const cost = sesCost(s);
-        let h = '<div class="sheet-title"><h3>' + esc(s.disc || s.kind || 'Termin') + '</h3><p>' + (validDate(s.date) ? WDL[d.getDay()] + ', ' + fd(s.date) : 'Ohne Datum') + ' · ' + esc(s.kind || 'Training') + '</p></div>';
+        let h = '<div class="sheet-title"><h3>' + esc(s.disc || s.kind || 'Termin') + '</h3><p>' + (validDate(s.date) ? WDL[d.getDay()] + ', ' + fd(s.date) : 'Ohne Datum') + (s.disc && s.disc !== (s.kind || 'Training') ? ' · ' + esc(s.kind || 'Training') : '') + '</p></div>';
         h += '<div class="tiles"><div class="tile"><b>' + n0(sesRounds(s)) + '</b><span>Schuss</span></div><div class="tile"><b>' + (cost != null ? eur(cost) : '–') + '</b><span>Munitionskosten</span></div><div class="tile"><b>' + runs.length + '</b><span>Timer-Läufe</span></div></div>';
-        const kv = [['Ort', s.place], ['Ergebnis', s.score]].filter((x) => x[1]);
+        const kv = [['Ort', s.place], ['Ergebnis', s.score], ['Kosten', +s.fee > 0 ? eur(+s.fee) + (s.kind === 'Match' ? ' Startgeld' : ' Standgebühr') : '']].filter((x) => x[1]);
         if (kv.length) h += '<div class="group" style="margin-top:12px">' + kv.map((x) => '<div class="kv"><span>' + x[0] + '</span><b>' + esc(x[1]) + '</b></div>').join('') + '</div>';
         const gl = sesGuns(s);
         if (gl.length) {
@@ -2043,6 +2953,39 @@
       title: 'Zeiten eintippen',
       sections,
       values: { name: lastNamed ? lastNamed.name : 'Lauf ' + (runsOf(s).length + 1), mode: 'spl', gid: lastNamed && lastNamed.gid && gids.indexOf(lastNamed.gid) >= 0 ? lastNamed.gid : '' },
+      /* Zahlenfeld mit Ziffernblock: die iPhone-Dezimaltastatur hat keine Leertaste, deshalb trennt ein eigener Knopf die Zeiten. Darunter live Anzahl und Summe. */
+      mount(root) {
+        const inp = root.querySelector('[data-k="times"]');
+        if (!inp) return;
+        inp.setAttribute('inputmode', 'decimal');
+        const bar = document.createElement('div');
+        bar.className = 'chips timekeys';
+        bar.innerHTML = '<button type="button" class="chip-btn" data-tk="next">Nächste Zeit →</button><button type="button" class="chip-btn" data-tk="back">Letzte löschen</button>';
+        const sum1 = document.createElement('p');
+        sum1.className = 'stockhint'; sum1.setAttribute('data-tsum', '');
+        inp.closest('.fld').appendChild(bar); inp.closest('.fld').appendChild(sum1);
+        const modeOf = () => { const b = root.querySelector('[data-f="mode"] [aria-checked="true"]'); return (b && b.dataset.segv) || 'spl'; };
+        const upd = () => {
+          const nums = inp.value.split(/[\s;]+/).filter(Boolean).map((t) => parseTime(t));
+          if (!nums.length) { sum1.textContent = ''; return; }
+          if (nums.some((x) => x === null || x < 0)) { sum1.textContent = 'Nur Zahlen, z. B. 1,42'; return; }
+          if (modeOf() === 'tot') { sum1.textContent = 'Gesamtzeit ' + nfx(nums[0], 2) + ' s'; return; }
+          const tot = sum(nums, (x) => x);
+          sum1.textContent = plural(nums.length, 'Schuss', 'Schuss') + ' · gesamt ' + nfx(tot, 2) + ' s' + (nums.length > 1 ? ' · Ø Split ' + nfx((tot - nums[0]) / (nums.length - 1), 2) + ' s' : '');
+        };
+        bar.addEventListener('pointerdown', (ev) => { if (ev.target.closest('[data-tk]')) ev.preventDefault(); });
+        bar.addEventListener('click', (ev) => {
+          const k = ev.target.closest('[data-tk]');
+          if (!k) return;
+          let t = inp.value.replace(/\s+$/, '');
+          if (k.dataset.tk === 'next') { if (t) t += ' '; }
+          else t = t.split(/\s+/).slice(0, -1).join(' ') + (t.indexOf(' ') > 0 ? ' ' : '');
+          inp.value = t; inp.focus(); upd();
+        });
+        inp.addEventListener('input', upd);
+        root.addEventListener('click', () => setTimeout(upd, 0));
+        upd();
+      },
       onSave(v) {
         const parts = v.times.split(/[\s;]+/).filter(Boolean);
         const nums = parts.map((t) => parseTime(t));
@@ -2081,10 +3024,65 @@
     }));
     return { years, y, ss, days, kw, lw, perGun, rounds: sum(ss, sesRounds) };
   }
+  /* Bedürfnis-Check nach § 14 WaffG, nur aus den Terminen in der App, rollierend ab heute.
+     Erwerb (Abs. 3 Nr. 2): in den letzten 12 Monaten in jedem ganzen Monat oder 18 Mal insgesamt.
+     Besitz (Abs. 4): in den letzten 24 Monaten mit eigener Waffe mindestens einmal alle drei Monate oder 6 Mal in einem geschlossenen 12-Monats-Zeitraum, je Waffengattung. */
+  const addMonths = (s, n) => { const d = pd(s), day = d.getDate(); d.setDate(1); d.setMonth(d.getMonth() + n); const last = new Date(d.getFullYear(), d.getMonth() + 1, 0).getDate(); d.setDate(Math.min(day, last)); return isoDate(d); };
+  function beduerfnis() {
+    const t = today(), kw = new Set(), lw = new Set(), all = new Set();
+    live('ses').forEach((s) => {
+      if (!validDate(s.date) || s.date > t) return;
+      const gs = sesGuns(s).map((x) => G(x.gid)).filter(Boolean);
+      all.add(s.date);
+      gs.forEach((g) => (g.kind === 'Kurzwaffe' ? kw : lw).add(s.date));
+    });
+    const has = (set, a, b) => Array.from(set).some((d) => d > a && d <= b);
+    const cnt = (set, a, b) => Array.from(set).filter((d) => d > a && d <= b).length;
+    /* Erwerb */
+    const f12 = addMonths(t, -12), n12 = cnt(all, f12, t);
+    const months = [];
+    const d0 = pd(f12); let y = d0.getFullYear(), m = d0.getMonth() + (d0.getDate() > 1 ? 1 : 0);
+    for (;;) {
+      const ms = new Date(y, m, 1), me = new Date(y, m + 1, 0);
+      if (isoDate(me) >= t) break;
+      const a = isoDate(ms), e = isoDate(me);
+      months.push({ l: MON[ms.getMonth()] + ' ' + String(ms.getFullYear()).slice(2), ok: Array.from(all).some((d) => d >= a && d <= e) });
+      m++;
+    }
+    const mOk = months.filter((x) => x.ok).length;
+    const erwerb = { n: n12, months, mOk, ok: n12 >= 18 || (months.length && mOk === months.length) };
+    /* Besitz je Gattung */
+    const besitz = (set) => {
+      const q = [];
+      for (let i = 0; i < 8; i++) { const b = addMonths(t, -3 * i), a = addMonths(t, -3 * (i + 1)); q.push(has(set, a, b)); }
+      let best = 0;
+      for (let i = 0; i <= 12; i++) { const b = addMonths(t, -i), a = addMonths(b, -12); best = Math.max(best, cnt(set, a, b)); }
+      const qOk = q.filter(Boolean).length;
+      return { qOk, best, n24: cnt(set, addMonths(t, -24), t), ok: qOk === 8 || best >= 6 };
+    };
+    const guns = live('gun');
+    return { erwerb, kw: guns.some((g) => g.kind === 'Kurzwaffe') ? besitz(kw) : null, lw: guns.some((g) => g.kind && g.kind !== 'Kurzwaffe') ? besitz(lw) : null };
+  }
+  function beduerfnisHTML() {
+    const b = beduerfnis(), e = b.erwerb;
+    const chip = (ok) => '<span class="chip ' + (ok ? 'ok' : 'warn') + '">' + (ok ? 'erfüllt' : 'offen') + '</span>';
+    const row = (t, sub, ok) => '<div class="row"><div class="main"><div class="t">' + esc(t) + '</div><div class="s wrap-t">' + esc(sub) + '</div></div>' + chip(ok) + '</div>';
+    const miss = e.months.filter((x) => !x.ok).map((x) => x.l);
+    let h = sec('Bedürfnis-Check', '<span class="meta">ab heute</span>') + '<div class="group">';
+    h += row('Erwerb · § 14 Abs. 3', e.mOk + ' von ' + e.months.length + ' ganzen Monaten belegt' + (!e.ok && miss.length && miss.length <= 6 ? ' (fehlt: ' + miss.join(', ') + ')' : '') + ' · oder ' + plural(e.n, 'Schießtag', 'Schießtage') + ' von 18 in 12 Monaten' + (!e.ok ? ', noch ' + (18 - e.n) : ''), e.ok);
+    [['kw', 'Kurzwaffe'], ['lw', 'Langwaffe']].forEach((x) => {
+      const v = b[x[0]];
+      if (!v) return;
+      h += row('Besitz ' + x[1] + ' · § 14 Abs. 4', v.qOk + ' von 8 Quartalen in 24 Monaten belegt · oder ' + plural(v.best, 'Tag', 'Tage') + ' von 6 im besten 12-Monats-Fenster' + (!v.ok ? ', noch ' + (6 - v.best) : ''), v.ok);
+    });
+    h += '</div>' + note('Gezählt werden Schießtage aus deinen Terminen, mit eigener Waffe je Gattung (PCC/SL zählt als Langwaffe). Maßgeblich ist die Bescheinigung deines Verbands, und nach zehn Jahren seit der ersten Eintragung genügt für den Besitz die Vereinsmitgliedschaft.');
+    return h;
+  }
   function nachweisView() {
     const n = nachweisData();
     let h = '<div class="hscroll" style="margin-top:14px">' + n.years.map((yy) => '<button type="button" class="fchip" aria-pressed="' + (yy === n.y) + '" data-act="nwYear:' + yy + '">' + yy + '</button>').join('') + '</div>';
     h += '<div class="tiles t4" style="margin-top:14px"><div class="tile"><b>' + n.days.size + '</b><span>Schießtage</span></div><div class="tile"><b>' + n0(n.rounds) + '</b><span>Schuss</span></div><div class="tile"><b>' + n.kw.size + '</b><span>Tage mit Kurzwaffe</span></div><div class="tile"><b>' + n.lw.size + '</b><span>Tage mit Langwaffe</span></div></div>';
+    h += beduerfnisHTML();
     if (!n.ss.length) return h + '<div style="margin-top:16px">' + emptyHTML(I.cal, 'Keine Termine in ' + n.y, 'Sobald du Termine einträgst, entsteht hier deine Jahresliste.', '') + '</div>';
     h += sec('Alle Termine ' + n.y) + '<div class="group">' + n.ss.map((s) => sesRow(s, true)).join('') + '</div>';
     if (n.perGun.size) {
@@ -2304,13 +3302,17 @@
     const all = [].concat.apply([], S.map((x) => x.ts)).concat([d.best.t]).concat(d.goal != null ? [d.goal] : []);
     let lo = Math.min.apply(null, all), hi = Math.max.apply(null, all);
     if (hi - lo < 0.1) { const c = (hi + lo) / 2; lo = c - 0.05; hi = c + 0.05; }
-    const pad = (hi - lo) * 0.1;
-    lo = Math.max(0, lo - pad); hi += pad;
+    /* Runde Achsenwerte: Schrittweite so wählen, dass 3 bis 5 Linien entstehen, Grenzen auf den Schritt runden. */
+    const span = (hi - lo) * 1.2;
+    const step = [0.05, 0.1, 0.2, 0.25, 0.5, 1, 2, 5, 10, 20].find((x) => span / x <= 4) || 50;
+    lo = Math.max(0, Math.floor((lo - (hi - lo) * 0.05) / step) * step); hi = Math.ceil((hi + (hi - lo) * 0.05) / step) * step;
+    if (hi - lo < step * 2) hi = lo + step * 2;
+    const dec = 2; /* Drillzeiten immer mit zwei Nachkommastellen, wie am Timer */
     const X = (i) => round(n === 1 ? (L + W - R) / 2 : L + (i * (W - R - L)) / (n - 1), 1);
     const Y = (v) => round(T + ((v - lo) / (hi - lo)) * (H - T - B), 1);
     const hl = (y, cls) => '<line class="' + cls + '" x1="' + L + '" x2="' + (W - R) + '" y1="' + y + '" y2="' + y + '"/>';
     let h = '';
-    [0, 0.5, 1].forEach((q) => { const v = lo + q * (hi - lo), y = Y(v); h += hl(y, 'grid') + '<text x="' + (L - 6) + '" y="' + round(y + 3.5, 1) + '" text-anchor="end">' + nfx(v, 2) + '</text>'; });
+    for (let v = lo, k = 0; v <= hi + 1e-9 && k < 12; v = lo + ++k * step) { const y = Y(v); h += hl(y, 'grid') + '<text x="' + (L - 6) + '" y="' + round(y + 3.5, 1) + '" text-anchor="end">' + nfx(v, dec) + ' s</text>'; }
     h += hl(Y(d.best.t), 'pbl');
     if (d.goal != null) h += hl(Y(d.goal), 'gl');
     S.forEach((x, i) => x.ts.forEach((t) => { h += '<circle class="pd" cx="' + X(i) + '" cy="' + Y(t) + '" r="2.4"/>'; }));
@@ -2743,7 +3745,7 @@
 
   /* ---------- Detailansicht ---------- */
   function partRowHTML(g, p) {
-    const st = partState(p, gunRounds(g));
+    const st = partState(p, gunRounds(g), gunFrom(g));
     const due = st.v < 1 ? partDue(g, p) : null;
     return '<div class="prow"><div class="prow-h"><div class="main"><button type="button" class="t" data-act="editPart:' + esc(g.id) + ':' + esc(p.id) + '">' + esc(p.name) + '</button></div><span class="chip ' + st.lvl + '">' + (st.lvl === 'bad' ? 'Fällig' : st.lvl === 'warn' ? 'Bald' : 'OK') + '</span><button type="button" class="btn sm tint" data-act="svc:' + esc(g.id) + ':' + esc(p.id) + '">' + I.check + 'Erledigt</button></div>' + progHTML(st.v, st.lvl) + '<div class="s">' + esc(st.txt) + (due && daysSince(due) >= -730 ? ' · voraussichtlich ' + dayMon(due) : '') + '</div></div>';
   }
@@ -2773,7 +3775,8 @@
         if (al.length) h += '<div class="group" style="margin-top:12px">' + al.map(alertRow).join('') + '</div>';
         const care = partsOf(g).filter(isCare), wear = partsOf(g).filter((p) => !isCare(p));
         if (care.length) h += sec('Pflege', '<span class="meta">' + esc((CARE[g.care] || {}).l || '') + '</span>') + '<div class="group">' + care.map((p) => partRowHTML(g, p)).join('') + '</div>';
-        h += sec('Verschleißteile') + (wear.length ? '<div class="group">' + wear.map((p) => partRowHTML(g, p)).join('') + '</div>' : '<div class="card c-sec" style="font-size:15px">Noch keine Verschleißteile.</div>');
+        const wBad = wear.filter((p) => partState(p, gunRounds(g), gunFrom(g)).v >= 1).length;
+        h += secF('Verschleißteile', '<span class="meta' + (wBad ? ' c-bad' : '') + '">' + (wear.length ? (wBad ? wBad + ' fällig' : wear.length + ' · alle ok') : '') + '</span>') + (wear.length ? '<div class="group">' + wear.map((p) => partRowHTML(g, p)).join('') + '</div>' : '<div class="card c-sec" style="font-size:15px">Noch keine Verschleißteile.</div>');
         h += '<div class="btns one"><button type="button" class="btn tint" data-act="addPart:' + esc(id) + '">' + I.plus + ' Wartungsteil hinzufügen</button></div>';
         h += note('Tippe auf einen Namen, um Intervall und Stand zu ändern. Die Prognose nutzt dein Schusstempo der letzten 90 Tage.');
         const ks = gunKits(id);
@@ -2781,20 +3784,20 @@
         const gcat = gunCatOf(g);
         if (gcat) {
           const fits = ks.filter((k) => k.cat === 'Optik').map((k) => { const o = k.optId ? OPTICS_BY_ID.get(k.optId) : null; const f = o ? optFit(gcat, o) : null; return '<div class="row"><span class="ico">' + I.scope + '</span><div class="main"><div class="t">' + esc(k.name) + ' ' + (f ? fitChip(f) : '') + '</div><div class="s wrap-t">' + esc(f ? f.s : 'Nicht aus dem Optik-Katalog, deshalb ohne Passt-Hinweis') + '</div></div></div>'; });
-          h += sec('Optik-Montage', '<span class="meta">laut Katalog</span>') + '<div class="group"><button type="button" class="row" data-act="gunCatInfo:' + esc(gcat.i) + '"><span class="ico acc">' + I.doc + '</span><div class="main"><div class="t">Datenblatt ' + esc(gunCatName(gcat)) + '</div><div class="s">' + esc(GUN_OPT_L[(gcat.opt || {}).t] || 'Keine Angabe') + '</div></div>' + I.chev + '</button>' + fits.join('') + '<button type="button" class="row" data-act="optFit:' + esc(id) + '"><span class="ico acc">' + I.search + '</span><div class="main"><div class="t">Welche Optik passt?</div><div class="s">Optik-Katalog mit Passt-Hinweis für diese Waffe</div></div>' + I.chev + '</button></div>';
+          h += secF('Optik-Montage', '<span class="meta">laut Katalog</span>') + '<div class="group"><button type="button" class="row" data-act="gunCatInfo:' + esc(gcat.i) + '"><span class="ico acc">' + I.doc + '</span><div class="main"><div class="t">Datenblatt ' + esc(gunCatName(gcat)) + '</div><div class="s">' + esc(GUN_OPT_L[(gcat.opt || {}).t] || 'Keine Angabe') + '</div></div>' + I.chev + '</button>' + fits.join('') + '<button type="button" class="row" data-act="optFit:' + esc(id) + '"><span class="ico acc">' + I.search + '</span><div class="main"><div class="t">Welche Optik passt?</div><div class="s">Optik-Katalog mit Passt-Hinweis für diese Waffe</div></div>' + I.chev + '</button></div>';
         }
         h += '<div class="btns"><button type="button" class="btn tint" data-act="newKitFor:' + esc(id) + '">' + I.plus + ' Hinzufügen</button>' + (binKits().filter((k) => k.cat !== 'Magazin').length ? '<button type="button" class="btn tint" data-act="mountFromBin:' + esc(id) + '">' + I.box + ' Aus Teilekiste</button>' : '') + '</div>';
         if (u.malRounds > 0) {
           const rate = (u.mal / u.malRounds) * 1000;
-          h += sec('Zuverlässigkeit') + '<div class="group"><div class="row"><span class="ico ' + (u.mal ? (rate > 2 ? 'bad' : 'warn') : 'ok') + '">' + (u.mal ? I.warn : I.check) + '</span><div class="main"><div class="t">' + (u.mal ? plural(u.mal, 'Störung', 'Störungen') : 'Keine Störungen') + '</div><div class="s">auf ' + n0(u.malRounds) + ' erfasste Schuss</div></div><div class="end"><div class="v">' + nfx(rate, 1) + '</div><div class="vs">pro 1.000</div></div></div></div>';
+          h += secF('Zuverlässigkeit') + '<div class="group"><div class="row"><span class="ico ' + (u.mal ? (rate > 2 ? 'bad' : 'warn') : 'ok') + '">' + (u.mal ? I.warn : I.check) + '</span><div class="main"><div class="t">' + (u.mal ? plural(u.mal, 'Störung', 'Störungen') : 'Keine Störungen') + '</div><div class="s">auf ' + n0(u.malRounds) + ' erfasste Schuss</div></div><div class="end"><div class="v">' + nfx(rate, 1) + '</div><div class="vs">pro 1.000</div></div></div></div>';
         }
         const kv = [['Hersteller', g.make], ['Modell', g.model], ['Lauflänge', g.barrel ? nd(g.barrel, 1) + ' mm' + (g.ported ? ', Ports' : '') + (g.comp ? ', Kompensator' : '') : (g.ported || g.comp ? [g.ported ? 'Ports' : '', g.comp ? 'Kompensator' : ''].filter(Boolean).join(', ') : '')], ['Gewicht', +g.weight ? nd(g.weight, 1) + ' g (leer)' : ''], ['Seriennummer', g.serial], ['WBK', g.wbk], ['Erworben', fd(g.acquired)], ['Kaufpreis', +g.price ? eur(+g.price) : ''], ['Zeitwert', +g.value ? eur(+g.value) : ''], ['Bisher geschossen', +g.start ? n0(g.start) + ' Schuss' : '']].filter((x) => x[1]);
-        if (kv.length) h += sec('Angaben') + '<div class="group">' + kv.map((x) => '<div class="kv"><span>' + x[0] + '</span><b>' + esc(x[1]) + '</b></div>').join('') + '</div>';
-        h += sec('Fotos', ph.length ? '<span class="meta">' + ph.length + '</span>' : '') + photoStrip(ph) + photoBtns('owner:' + id);
+        if (kv.length) h += secF('Angaben') + '<div class="group">' + kv.map((x) => '<div class="kv"><span>' + x[0] + '</span><b>' + esc(x[1]) + '</b></div>').join('') + '</div>';
+        h += secF('Fotos', ph.length ? '<span class="meta">' + ph.length + '</span>' : '') + photoStrip(ph) + photoBtns('owner:' + id);
         const jl = journalOf(g);
-        if (jl.length) h += sec('Wartungsjournal') + '<div class="group">' + jl.slice(0, 15).map((l) => '<div class="row"><span class="ico ' + (l.type === 'add' ? '' : 'ok') + '">' + I[JICON[l.type] || 'check'] + '</span><div class="main"><div class="t wrap-t">' + esc(l.title) + '</div><div class="s wrap-t">' + esc([fd(l.date), l.at != null ? 'bei ' + n0(l.at) + ' Schuss' : '', l.note].filter(Boolean).join(' · ')) + '</div></div></div>').join('') + '</div>';
+        if (jl.length) h += secF('Wartungsjournal') + '<div class="group">' + jl.slice(0, 15).map((l) => '<div class="row"><span class="ico ' + (l.type === 'add' ? '' : 'ok') + '">' + I[JICON[l.type] || 'check'] + '</span><div class="main"><div class="t wrap-t">' + esc(l.title) + '</div><div class="s wrap-t">' + esc([fd(l.date), l.at != null ? 'bei ' + n0(l.at) + ' Schuss' : '', l.note].filter(Boolean).join(' · ')) + '</div></div></div>').join('') + '</div>';
         const ss = live('ses').filter((s) => sesGuns(s).some((x) => x.gid === id)).sort(bySesDesc);
-        if (ss.length) h += sec('Letzte Termine') + '<div class="group">' + ss.slice(0, 5).map((s) => sesRow(s, true)).join('') + '</div>';
+        if (ss.length) h += secF('Letzte Termine') + '<div class="group">' + ss.slice(0, 5).map((s) => sesRow(s, true)).join('') + '</div>';
         if (g.notes) h += sec('Notizen') + '<div class="card" style="white-space:pre-wrap;font-size:16px">' + esc(g.notes) + '</div>';
         return h;
       },
@@ -2978,8 +3981,8 @@
     else sections.push({ fields: [{ k: 'base', l: 'Schuss vor der Erfassung', type: 'int', min: 0, unit: 'Schuss' }], foot: 'Montieren und Abbauen über die Detailansicht.' });
     if (cat === 'Optik' || cat === 'Lampe') sections.push({ h: 'Batterie', fields: [{ k: 'bat', l: 'Typ', type: 'select', opts: BATS }, { k: 'batDate', l: 'Eingesetzt am', type: 'date' }, { k: 'batDays', l: 'Wechseln alle', type: 'int', min: 0, unit: 'Tage', hint: '0 = keine Erinnerung' }] });
     if (cat === 'Optik') sections.push({ h: 'Montage', fields: [{ k: 'torque', l: 'Drehmoment', type: 'num', min: 0, unit: 'Nm' }, { k: 'torqueDate', l: 'Zuletzt geprüft', type: 'date' }] });
-    if (cat === 'Magazin') sections.push({ h: 'Federn', fields: [{ k: 'every', l: 'Wechseln alle', type: 'int', min: 0, unit: 'Schuss', hint: '0 = keine Erinnerung' }] });
-    sections.push({ h: 'Versicherung', fields: [{ k: 'price', l: 'Kaufpreis', type: 'num', min: 0, unit: '€' }, { k: 'value', l: 'Zeitwert', type: 'num', min: 0, unit: '€' }, { k: 'note', l: 'Notiz', type: 'textarea' }] });
+    if (cat === 'Magazin') sections.push({ h: 'Federn', fields: [{ k: 'every', l: 'Wechseln alle', type: 'int', min: 0, unit: 'Schuss je Magazin', hint: 'Angabe je Magazin, wie beim Hersteller. Bei einem Set teilt die App die Schusszahl gleichmäßig auf die Magazine auf. 0 = keine Erinnerung.' }] });
+    sections.push({ h: 'Versicherung', fields: [{ k: 'price', l: 'Kaufpreis', type: 'num', min: 0, unit: '€' }, { k: 'bought', l: 'Gekauft am', type: 'date', hint: 'Für die Ausgaben je Jahr. Leer: Datum der Anlage.' }, { k: 'value', l: 'Zeitwert', type: 'num', min: 0, unit: '€' }, { k: 'note', l: 'Notiz', type: 'textarea' }] });
     let optId = k && k.optId ? k.optId : '';
     const vals = k ? clone(k) : { gid: preset.gid || '', base: cat === 'Baugruppe' && g0 ? gunRounds(g0) : 0, qty: 3, every: cat === 'Magazin' ? 5000 : 0, bat: cat === 'Lampe' ? 'CR123A' : 'CR2032', batDate: today(), batDays: 365, torqueDate: today() };
     openForm({
@@ -3005,7 +4008,7 @@
       },
       onSave(o) {
         if (isNew) {
-          const rec = { t: 'kit', id: nid(), cat, name: o.name, serial: o.serial || '', base: o.base || 0, price: o.price, value: o.value, note: o.note, log: [] };
+          const rec = { t: 'kit', id: nid(), cat, name: o.name, serial: o.serial || '', base: o.base || 0, price: o.price, bought: o.bought || '', value: o.value, note: o.note, log: [] };
           if (cat === 'Optik' || cat === 'Lampe') Object.assign(rec, { bat: o.bat, batDate: o.batDate || today(), batDays: o.batDays || 0 });
           if (cat === 'Optik') Object.assign(rec, { torque: o.torque, torqueDate: o.torqueDate, zero: [], optId: optIdFor(o.name, optId) });
           if (cat === 'Magazin') Object.assign(rec, { qty: o.qty || 1, gid: o.gid || '', every: o.every || 0, at: o.base || 0 });
@@ -3023,7 +4026,7 @@
         } else {
           const cur = G(k.id);
           if (!cur) return;
-          const n = Object.assign(clone(cur), { name: o.name, serial: o.serial || '', base: o.base || 0, price: o.price, value: o.value, note: o.note });
+          const n = Object.assign(clone(cur), { name: o.name, serial: o.serial || '', base: o.base || 0, price: o.price, bought: o.bought || '', value: o.value, note: o.note });
           if (cat === 'Optik' || cat === 'Lampe') Object.assign(n, { bat: o.bat, batDate: o.batDate, batDays: o.batDays || 0 });
           if (cat === 'Optik') Object.assign(n, { torque: o.torque, torqueDate: o.torqueDate, optId: optIdFor(o.name, optId) });
           if (cat === 'Magazin') Object.assign(n, { qty: o.qty || 1, gid: o.gid || '', every: o.every || 0 });
@@ -3044,8 +4047,9 @@
         const ph = photosOf(id);
         let h = '<div class="sheet-title"><h3>' + esc(k.name) + '</h3><p>' + esc([k.cat === 'Lampe' ? 'Waffenlicht' : k.cat, g ? (k.cat === 'Magazin' ? 'für ' : 'an ') + g.name : kitGunId(k) ? 'Waffe gelöscht' : k.cat === 'Magazin' ? 'ohne Waffe' : 'in der Teilekiste'].join(' · ')) + '</p></div>';
         const tiles = ['<div class="tile"><b>' + n0(kitRounds(k)) + '</b><span>Schuss</span></div>'];
-        if (b) tiles.push('<div class="tile' + (b.lvl === 'bad' ? ' bad' : '') + '"><b>' + (b.v >= 1 ? 'Fällig' : n0(Math.max(0, (+k.batDays || 0) - Math.max(0, daysSince(k.batDate))))) + '</b><span>' + (b.v >= 1 ? 'Batterie' : 'Tage Batterie') + '</span></div>');
-        if (m) tiles.push('<div class="tile' + (m.lvl === 'bad' ? ' bad' : '') + '"><b>' + (m.v >= 1 ? 'Fällig' : n0(+k.every - m.since)) + '</b><span>' + (m.v >= 1 ? 'Federn' : 'Schuss bis Federn') + '</span></div>');
+        if (b) tiles.push('<div class="tile' + (b.lvl === 'bad' ? ' bad' : '') + '"><b>' + (b.v >= 1 ? 'Fällig' : n0(Math.max(0, (+k.batDays || 0) - Math.max(0, daysSince(k.batDate))))) + '</b><span>' + (b.v >= 1 ? 'Batterie' : 'Tage bis Batterie') + '</span></div>');
+        if (k.cat === 'Magazin' && +k.qty > 1) tiles.push('<div class="tile"><b>' + n0(kitRounds(k) / Math.round(+k.qty)) + '</b><span>Schuss je Magazin</span></div>');
+        if (m) tiles.push('<div class="tile' + (m.lvl === 'bad' ? ' bad' : '') + '"><b>' + (m.v >= 1 ? 'Fällig' : n0(+k.every - m.since)) + '</b><span>' + (m.v >= 1 ? 'Federn' : m.qty > 1 ? 'je Magazin bis Federn' : 'Schuss bis Federn') + '</span></div>');
         if (a && validDate(a.from)) tiles.push('<div class="tile"><b>' + dayMon(a.from) + '</b><span>montiert seit</span></div>');
         h += '<div class="tiles' + (tiles.length === 2 ? ' t2' : '') + '">' + tiles.slice(0, 3).join('') + '</div>';
         const btns = [];
@@ -3060,15 +4064,15 @@
           if (z.z) h += '<div class="btns one"><button type="button" class="btn tint" data-act="zeroEdit:' + esc(id) + ':' + esc(z.z.id) + '">Letzten Eintrag bearbeiten</button></div>';
         }
         const kv = [['Batterie', k.bat === 'keine' ? 'ohne Batterie' : k.bat ? k.bat + (validDate(k.batDate) ? ', eingesetzt ' + fd(k.batDate) : '') : ''], ['Drehmoment', k.torque ? nd(k.torque, 2) + ' Nm' + (validDate(k.torqueDate) ? ', geprüft ' + fd(k.torqueDate) : '') : ''], ['Magazine', k.cat === 'Magazin' && k.qty ? k.qty + ' Stück' : ''], ['Seriennummer', k.serial], ['Kaufpreis', +k.price ? eur(+k.price) : ''], ['Zeitwert', +k.value ? eur(+k.value) : '']].filter((x) => x[1]);
-        if (kv.length) h += sec('Angaben') + '<div class="group">' + kv.map((x) => '<div class="kv"><span>' + x[0] + '</span><b>' + esc(x[1]) + '</b></div>').join('') + '</div>';
+        if (kv.length) h += secF('Angaben') + '<div class="group">' + kv.map((x) => '<div class="kv"><span>' + x[0] + '</span><b>' + esc(x[1]) + '</b></div>').join('') + '</div>';
         const od = k.cat === 'Optik' && k.optId ? OPTICS_BY_ID.get(k.optId) : null;
         if (od) h += '<div class="btns one"><button type="button" class="btn tint" data-act="optInfo:' + esc(od.i) + '">' + I.doc + ' Datenblatt aus dem Katalog</button></div>';
         const ms = kitMounts(k).slice().reverse();
-        if (ms.length) h += sec('Montiert an') + '<div class="group">' + ms.map((mm) => { const gg = G(mm.gid); const r = (mm.off != null ? +mm.off : gg ? gunRounds(gg) : +mm.at || 0) - (+mm.at || 0); return '<div class="row"><span class="ico">' + I.pin + '</span><div class="main"><div class="t">' + esc(gg ? gg.name : 'Gelöschte Waffe') + '</div><div class="s">' + esc(fd(mm.from) + ' – ' + (mm.off == null ? 'heute' : fd(mm.to))) + '</div></div><div class="end"><div class="v">' + n0(Math.max(0, r)) + '</div><div class="vs">Schuss</div></div></div>'; }).join('') + '</div>';
+        if (ms.length) h += secF('Montiert an') + '<div class="group">' + ms.map((mm) => { const gg = G(mm.gid); const r = (mm.off != null ? +mm.off : gg ? gunRounds(gg) : +mm.at || 0) - (+mm.at || 0); return '<div class="row"><span class="ico">' + I.pin + '</span><div class="main"><div class="t">' + esc(gg ? gg.name : 'Gelöschte Waffe') + '</div><div class="s">' + esc(fd(mm.from) + ' – ' + (mm.off == null ? 'heute' : fd(mm.to))) + '</div></div><div class="end"><div class="v">' + n0(Math.max(0, r)) + '</div><div class="vs">Schuss</div></div></div>'; }).join('') + '</div>';
         const lg = kitsLog(k).slice().sort(byDateDesc);
-        if (lg.length) h += sec('Verlauf') + '<div class="group">' + lg.slice(0, 12).map((l) => '<div class="row"><span class="ico ok">' + I[JICON[l.type] || 'check'] + '</span><div class="main"><div class="t wrap-t">' + esc(l.title) + '</div><div class="s wrap-t">' + esc([fd(l.date), l.note].filter(Boolean).join(' · ')) + '</div></div></div>').join('') + '</div>';
+        if (lg.length) h += secF('Verlauf') + '<div class="group">' + lg.slice(0, 12).map((l) => '<div class="row"><span class="ico ok">' + I[JICON[l.type] || 'check'] + '</span><div class="main"><div class="t wrap-t">' + esc(l.title) + '</div><div class="s wrap-t">' + esc([fd(l.date), l.note].filter(Boolean).join(' · ')) + '</div></div></div>').join('') + '</div>';
         if (k.note) h += sec('Notiz') + '<div class="card" style="white-space:pre-wrap;font-size:16px">' + esc(k.note) + '</div>';
-        h += sec('Fotos') + photoStrip(ph) + photoBtns('owner:' + id);
+        h += secF('Fotos') + photoStrip(ph) + photoBtns('owner:' + id);
         return h;
       },
       mount: (root) => wireOwnerPhotos(root, id, 'Foto')
@@ -3672,26 +4676,46 @@
     for (let i = 0; i < s.length; i++) { if (on[i] !== open) { out += on[i] ? '<mark>' : '</mark>'; open = on[i]; } out += esc(s[i]); }
     return out + (open ? '</mark>' : '');
   }
+  /* Untertitel so ordnen, dass der Treffer sichtbar bleibt: passende Teile rücken direkt hinter den ersten Teil (meist Datum oder Art). */
+  /* Ausschnitt aus einer Notiz rund um den ersten Treffer. */
+  function noteSnip(text, toks) {
+    const t = String(text || '').replace(/\s+/g, ' ').trim(), low = t.toLowerCase();
+    let i = -1;
+    toks.some((k) => { i = low.indexOf(k); return i >= 0; });
+    if (i < 0) return '';
+    let a = Math.max(0, i - 18), b = Math.min(t.length, i + 30);
+    if (a > 0) { const sp = t.lastIndexOf(' ', a); a = sp >= 0 ? (i - sp <= 30 ? sp + 1 : a) : (i <= 30 ? 0 : a); }
+    if (b < t.length) { const sp = t.indexOf(' ', b); b = sp >= 0 ? (sp - i <= 45 ? sp : b) : (t.length - i <= 45 ? t.length : b); }
+    return '„' + (a ? '…' : '') + t.slice(a, b).trim() + (b < t.length ? '…' : '') + '“';
+  }
+  function subFocus(sub, toks) {
+    const parts = String(sub || '').split(' · ');
+    if (parts.length < 3) return sub;
+    const m = (x) => toks.some((t) => t && x.toLowerCase().indexOf(t) >= 0);
+    const head = parts[0], rest = parts.slice(1);
+    return [head].concat(rest.filter(m), rest.filter((x) => !m(x))).join(' · ');
+  }
   function searchGroups(q) {
     const toks = searchToks(q);
     if (!toks.length) return [];
     const hit = (parts) => { const k = optKey(parts.filter(Boolean).join(' ')), kc = k.replace(/ /g, ''); return toks.every((t) => k.indexOf(t) >= 0 || kc.indexOf(t) >= 0); };
     const titleFirst = (list) => list.sort((a, b) => (hit([b.t]) ? 1 : 0) - (hit([a.t]) ? 1 : 0));
     const tokIn = (s) => !!s && toks.some((t) => optKey(s).replace(/ /g, '').indexOf(t) >= 0);
+    const nsn = (txt, shown) => (tokIn(txt) && !hit([shown]) ? noteSnip(txt, toks) : '');
     const G2 = [];
     const add = (label, icon, items) => { if (items.length) G2.push({ label, icon, items }); };
     add('Waffen', I.wrench, titleFirst(live('gun').filter((g) => hit([g.name, g.make, g.model, g.nick, g.cal, g.kind, g.serial, g.wbk, g.notes])).map((g) => ({
-      t: g.name, s: [g.make || g.model ? [g.make, g.model].filter(Boolean).join(' ') : '', g.cal, tokIn(g.serial) ? 'Seriennummer ' + g.serial : '', tokIn(g.wbk) ? g.wbk : ''].filter(Boolean).join(' · '), act: 'showGun:' + g.id }))));
+      t: g.name, s: [g.make || g.model ? [g.make, g.model].filter(Boolean).join(' ') : '', g.cal, tokIn(g.serial) ? 'Seriennummer ' + g.serial : '', tokIn(g.wbk) ? g.wbk : '', nsn(g.notes, g.name + ' ' + g.make + ' ' + g.model + ' ' + g.cal)].filter(Boolean).join(' · '), act: 'showGun:' + g.id }))));
     add('Ausstattung', I.scope, titleFirst(live('kit').filter((k) => hit([k.name, k.cat, k.serial, k.note, (kitGun(k) || {}).name])).map((k) => ({
       t: k.name, s: [k.cat, kitGun(k) ? kitGun(k).name : (k.cat === 'Magazin' && G(k.gid) ? G(k.gid).name : 'Teilekiste'), tokIn(k.serial) ? 'Seriennummer ' + k.serial : ''].filter(Boolean).join(' · '), act: 'showKit:' + k.id }))));
     add('Munition', I.box, titleFirst(live('ammo').filter((a) => hit([a.name, a.cal, a.kind, a.notes])).map((a) => ({
-      t: a.name, s: [a.cal, n0(ammoStock(a)) + ' Schuss im Lager'].filter(Boolean).join(' · '), act: 'showAmmo:' + a.id }))));
+      t: a.name, s: [a.cal, n0(ammoStock(a)) + ' Schuss im Lager', nsn(a.notes, a.name + ' ' + a.cal + ' ' + a.kind)].filter(Boolean).join(' · '), act: 'showAmmo:' + a.id }))));
     add('Komponenten', I.stack, titleFirst(live('comp').filter((c) => hit([c.name, c.cat, c.notes])).map((c) => ({
       t: c.name, s: [c.cat, n0(compStock(c)) + ' im Lager'].filter(Boolean).join(' · '), act: 'showComp:' + c.id }))));
     add('Ladungen', I.bullet, titleFirst(live('load').filter((l) => hit([loadName(l), l.powder, l.primer, l.src, l.status, l.notes])).map((l) => ({
-      t: loadName(l), s: [l.powder ? l.powder + (l.charge ? ' ' + nd(l.charge, 2) + ' gr' : '') : '', l.status || 'Test', l.src].filter(Boolean).join(' · '), act: 'showLoad:' + l.id }))));
+      t: loadName(l), s: [l.powder ? l.powder + (l.charge ? ' ' + nd(l.charge, 2) + ' gr' : '') : '', l.status || 'Test', l.src, nsn(l.notes, [loadName(l), l.powder, l.primer, l.src, l.status].join(' '))].filter(Boolean).join(' · '), act: 'showLoad:' + l.id }))));
     add('Termine', I.timer, live('ses').filter((s) => hit([s.disc, s.kind, s.place, s.notes, fd(s.date), sesGuns(s).map((x) => (G(x.gid) || {}).name).join(' ')])).sort(bySesDesc).map((s) => ({
-      t: s.disc || s.kind || 'Termin', s: [fd(s.date), s.place, sesGuns(s).map((x) => (G(x.gid) || {}).name).filter(Boolean).join(', '), n0(sesRounds(s)) + ' Schuss'].filter(Boolean).join(' · '), act: 'showSes:' + s.id })));
+      t: s.disc || s.kind || 'Termin', s: [fd(s.date), s.place, sesGuns(s).map((x) => (G(x.gid) || {}).name).filter(Boolean).join(', '), n0(sesRounds(s)) + ' Schuss', nsn(s.notes, [s.disc, s.kind, s.place, fd(s.date), sesGuns(s).map((x) => (G(x.gid) || {}).name).join(' ')].join(' '))].filter(Boolean).join(' · '), act: 'showSes:' + s.id })));
     add('Drills', I.timer, perfData().drills.filter((d) => hit([d.name, drillGunName(d.gid)])).map((d) => ({
       t: d.name, s: [drillGunName(d.gid), plural(d.n, 'Lauf', 'Läufe'), 'Bestzeit ' + secs(d.best.t)].join(' · '), act: drillAct(d) })));
     add('Chrono', I.gauge, live('chr').filter((c) => hit([chrName(c), fd(c.date), (G(c.gid) || {}).name])).sort((a, b) => String(b.date || '').localeCompare(String(a.date || ''))).map((c) => {
@@ -3700,6 +4724,8 @@
     }));
     add('Trefferbilder', I.target, live('grp').filter((g) => hit([fd(g.date), (G(g.gid) || {}).name, (G(g.aid) || {}).name, G(g.lid) ? loadName(G(g.lid)) : '', g.notes, g.note])).sort(byDateDesc).map((g) => ({
       t: nd(g.size, 1) + ' mm auf ' + nd(g.dist, 0) + ' m', s: [fd(g.date), (G(g.gid) || {}).name, (G(g.aid) || {}).name].filter(Boolean).join(' · '), act: 'showGrp:' + g.id })));
+    add('Ausgaben', I.euro, live('exp').filter((e) => hit([e.title, expCat(e.cat)[1], e.note, fd(e.date)])).sort(byDateDesc).map((e) => ({
+      t: e.title || expCat(e.cat)[1], s: [fd(e.date), expCat(e.cat)[1], eur(+e.amt)].filter(Boolean).join(' · '), act: 'expEdit:' + e.id })));
     add('Optik-Katalog', I.scope, optFilter({ u: 'A', t: '', b: '', q }).map((o) => ({ t: optName(o), s: optSub(o), act: 'optInfo:' + o.i })));
     add('Waffen-Katalog', I.doc, gunFilter({ k: 'A', b: '', q }).map((g) => ({ t: gunCatName(g), s: gunCatSub(g), act: 'gunCatInfo:' + g.i })));
     return G2;
@@ -3721,7 +4747,7 @@
           const n = sum(gs, (g) => g.items.length);
           box.innerHTML = '<p class="fgroup-f" data-cnt>' + plural(n, 'Treffer', 'Treffer') + '</p>' + (gs.map((g) => {
             const all = st.more[g.label], shown = all ? g.items : g.items.slice(0, SEARCH_MAX);
-            return sec(g.label, '<span class="meta">' + g.items.length + '</span>') + '<div class="group">' + shown.map((x) => '<button type="button" class="row" data-act="' + esc(x.act) + '"><span class="ico acc">' + g.icon + '</span><div class="main"><div class="t">' + hlHTML(x.t, toks) + '</div><div class="s">' + hlHTML(x.s, toks) + '</div></div>' + I.chev + '</button>').join('') +
+            return sec(g.label, '<span class="meta">' + g.items.length + '</span>') + '<div class="group">' + shown.map((x) => '<button type="button" class="row" data-act="' + esc(x.act) + '"><span class="ico acc">' + g.icon + '</span><div class="main"><div class="t">' + hlHTML(x.t, toks) + '</div><div class="s clamp2">' + hlHTML(subFocus(x.s, toks), toks) + '</div></div>' + I.chev + '</button>').join('') +
               (g.items.length > shown.length ? '<button type="button" class="row" data-more="' + esc(g.label) + '"><div class="main"><div class="t c-acc">Alle ' + g.items.length + ' anzeigen</div></div></button>' : '') + '</div>';
           }).join('') || '<div class="card c-sec" style="font-size:15px">Nichts gefunden.</div>');
         };
@@ -3749,7 +4775,7 @@
       deleteMsg: 'Termine behalten ihre Schusszahlen. Die Sorte verschwindet aus dem Lager.',
       onSave(o) {
         if (isNew) {
-          const buys = o.qty ? [{ id: nid(), date: today(), qty: o.qty, price: o.price || 0 }] : [];
+          const buys = o.qty ? [{ id: nid(), date: today(), qty: o.qty, price: o.price || 0, init: 1 }] : [];
           save({ t: 'ammo', name: o.name, cal: o.cal, kind: o.kind || 'Fabrik', min: o.min || 0, buys }).then(() => toast('Munition angelegt'));
         } else save(Object.assign(clone(a), { name: o.name, cal: o.cal, kind: o.kind || 'Fabrik', min: o.min || 0 })).then(() => toast('Gespeichert'));
       }
@@ -3760,20 +4786,43 @@
     if (!o) return;
     const isComp = o.t === 'comp';
     const unit = isComp ? compUnit(o) : 'Stk';
+    const prev = buysOf(o).filter((b) => !b.corr && !b.bid && +b.qty > 0).sort((a, b) => String(b.date).localeCompare(String(a.date)));
+    const qChips = Array.from(new Set(prev.map((b) => fmtIn(+b.qty)))).slice(0, 4);
+    const shops = Array.from(new Set(live('ammo').concat(live('comp')).flatMap((x) => buysOf(x)).filter((b) => b.shop).sort((a, b) => String(b.date).localeCompare(String(a.date))).map((b) => b.shop))).slice(0, 4);
+    const lastPer = (() => { const b = prev.find((x) => +x.price > 0); return b ? b.price / b.qty : null; })();
+    const stock = isComp ? compStock(o) : ammoStock(o);
+    const per = (x) => (unit === 'g' ? eur(x * 1000) + ' / kg' : (x < 1 ? (x).toLocaleString('de-DE', { minimumFractionDigits: 3, maximumFractionDigits: 3 }) + ' €' : eur(x)) + ' / Stk');
     openForm({
       title: 'Zugang',
       intro: '<div class="sheet-title"><h3>' + esc(o.name) + '</h3><p>Neuer Kauf oder Lieferung</p></div>',
       sections: [{ fields: [
         { k: 'date', l: 'Datum', type: 'date', req: 1 },
-        { k: 'qty', l: 'Menge', type: unit === 'g' ? 'num' : 'int', req: 1, unit: unit === 'g' ? 'g' : 'Stk' },
-        { k: 'price', l: 'Preis gesamt', type: 'num', min: 0, unit: '€', hint: 'Mit Versand, wenn die Kosten pro Schuss genau sein sollen.' }
+        { k: 'qty', l: 'Menge', type: unit === 'g' ? 'num' : 'int', req: 1, unit: unit === 'g' ? 'g' : 'Stk', chips: qChips },
+        { k: 'price', l: 'Preis gesamt', type: 'num', min: 0, unit: '€', hint: 'Mit Versand, wenn die Kosten pro Schuss genau sein sollen.' },
+        { k: 'shop', l: 'Händler', ph: 'optional', chips: shops }
       ] }],
+      tail: '<div class="calc" data-bcalc></div>',
       values: { date: today() },
+      mount(root) {
+        const box = root.querySelector('[data-bcalc]');
+        const upd = () => {
+          const q = parseNum(root.querySelector('[data-k="qty"]').value, unit !== 'g'), pr = parseNum(root.querySelector('[data-k="price"]').value, false);
+          const ok = typeof q === 'number' && q > 0;
+          let h = '<div><span>Bestand danach</span><b>' + (ok ? fq(stock + q, unit) + ' ' + unit : fq(stock, unit) + ' ' + unit + ' + Menge') + '</b></div>';
+          const x = ok && typeof pr === 'number' && pr > 0 ? pr / q : null;
+          h += '<div><span>Preis</span><b' + (x && lastPer && x > lastPer * 1.15 ? ' class="warn"' : '') + '>' + (x ? per(x) : '–') + '</b></div>';
+          if (lastPer) h += '<div><span>Zuletzt</span><b>' + per(lastPer) + (x ? ' (' + (x >= lastPer ? '+' : '−') + n0(Math.abs(x / lastPer - 1) * 100) + ' %)' : '') + '</b></div>';
+          box.innerHTML = h;
+        };
+        root.addEventListener('input', upd);
+        root.addEventListener('click', () => setTimeout(upd, 0));
+        upd();
+      },
       onSave(v) {
         if (!(v.qty > 0)) { toast('Die Menge muss größer als 0 sein'); return false; }
         const cur = G(id);
         if (!cur) return;
-        save(Object.assign(clone(cur), { buys: buysOf(cur).concat([{ id: nid(), date: v.date, qty: v.qty, price: v.price || 0 }]) })).then(() => toast('+' + fq(v.qty, unit) + ' ' + unit + ' eingebucht'));
+        save(Object.assign(clone(cur), { buys: buysOf(cur).concat([Object.assign({ id: nid(), date: v.date, qty: v.qty, price: v.price || 0 }, v.shop ? { shop: String(v.shop).trim() } : {})]) })).then(() => toast('+' + fq(v.qty, unit) + ' ' + unit + ' eingebucht'));
       }
     });
   }
@@ -3819,9 +4868,9 @@
     if (!list.length) return '<div class="card c-sec" style="font-size:15px">Noch keine Zugänge.</div>';
     return '<div class="group">' + list.map((x) => {
       const b = x.b;
-      const label = b.corr ? 'Korrektur' : b.bid ? 'Selbst geladen' : 'Kauf';
+      const label = b.corr ? 'Korrektur' : b.bid ? 'Selbst geladen' : b.shop || '';
       const per = !b.corr && +b.qty > 0 && +b.price > 0 ? eur(b.price / b.qty) + ' / ' + (unit === 'g' ? 'g' : 'Stk') : '';
-      return '<div class="row"><div class="main"><div class="t">' + (b.qty > 0 ? '+' : '') + fq(b.qty, unit) + ' ' + unit + '</div><div class="s">' + fd(b.date) + ' · ' + label + (per ? ' · ' + per : '') + '</div></div><div class="end"><div class="v">' + (+b.price ? eur(+b.price) : '') + '</div></div><button type="button" class="xbtn" data-act="delBuy:' + esc(o.id) + ':' + x.i + '" aria-label="Eintrag löschen">' + I.x + '</button></div>';
+      return '<div class="row"><div class="main"><div class="t">' + (b.qty > 0 ? '+' : '') + fq(b.qty, unit) + ' ' + unit + '</div><div class="s">' + esc([fd(b.date), label, per].filter(Boolean).join(' · ')) + '</div></div><div class="end"><div class="v">' + (+b.price ? eur(+b.price) : '') + '</div></div><button type="button" class="xbtn" data-act="delBuy:' + esc(o.id) + ':' + x.i + '" aria-label="Eintrag löschen">' + I.x + '</button></div>';
     }).join('') + '</div>';
   }
   function showAmmo(id) {
@@ -3834,13 +4883,13 @@
         const st = ammoStock(a), uc = unitCost(a), low = +a.min > 0 && st < +a.min;
         let h = '<div class="sheet-title"><h3>' + esc(a.name) + '</h3><p>' + esc([a.cal, a.kind].filter(Boolean).join(' · ')) + '</p></div>';
         h += '<div class="tiles"><div class="tile' + (low || st < 0 ? ' bad' : '') + '"><b>' + n0(st) + '</b><span>Bestand' + (+a.min ? ' (min. ' + n0(a.min) + ')' : '') + '</span></div><div class="tile"><b>' + (uc != null ? eur(uc) : '–') + '</b><span>pro Schuss</span></div><div class="tile"><b>' + n0(ammoUsed(a)) + '</b><span>verschossen</span></div></div>';
-        h += '<div class="btns"><button type="button" class="btn" data-act="buy:' + esc(id) + '">' + I.plus + ' Zugang</button><button type="button" class="btn tint" data-act="corr:' + esc(id) + '">Bestand korrigieren</button></div>';
+        h += '<div class="btns"><button type="button" class="btn" data-act="buy:' + esc(id) + '">' + I.plus + ' Zugang</button><button type="button" class="btn tint" data-act="corr:' + esc(id) + '">' + I.tune + ' Korrigieren</button></div>';
         const l = G(a.lid);
         if (l) h += sec('Ladung') + '<div class="group"><button type="button" class="row" data-act="showLoad:' + esc(l.id) + '"><span class="ico acc">' + I.bullet + '</span><div class="main"><div class="t">' + esc(loadName(l)) + '</div><div class="s">' + esc([l.powder, l.charge ? nd(l.charge, 2) + ' gr' : ''].filter(Boolean).join(' ')) + '</div></div>' + I.chev + '</button></div>';
-        h += sec('Zugänge') + buysListHTML(a, 'Stk');
+        h += secF('Zugänge') + buysListHTML(a, 'Stk');
         const used = [];
         live('ses').sort(bySesDesc).forEach((s) => { const r = sum(sesGuns(s).filter((x) => x.aid === id), (x) => x.rounds); if (r) used.push({ s, r }); });
-        if (used.length) h += sec('Verbrauch', '<span class="meta">' + used.length + ' Termine</span>') + '<div class="group">' + used.slice(0, 12).map((x) => '<button type="button" class="row" data-act="showSes:' + esc(x.s.id) + '"><div class="main"><div class="t">' + esc(x.s.disc || x.s.kind || 'Termin') + '</div><div class="s">' + fd(x.s.date) + '</div></div><div class="end"><div class="v">−' + n0(x.r) + '</div></div>' + I.chev + '</button>').join('') + '</div>';
+        if (used.length) h += secF('Verbrauch', '<span class="meta">' + used.length + ' Termine</span>') + '<div class="group">' + used.slice(0, 12).map((x) => '<button type="button" class="row" data-act="showSes:' + esc(x.s.id) + '"><div class="main"><div class="t">' + esc(x.s.disc || x.s.kind || 'Termin') + '</div><div class="s">' + fd(x.s.date) + '</div></div><div class="end"><div class="v">−' + n0(x.r) + '</div></div>' + I.chev + '</button>').join('') + '</div>';
         return h;
       }
     });
@@ -3858,7 +4907,7 @@
       onSave(o) {
         if (isNew) {
           const qty = o.cat === 'Pulver' ? o.qty : o.qty == null ? null : Math.round(o.qty);
-          const buys = qty ? [{ id: nid(), date: today(), qty, price: o.price || 0 }] : [];
+          const buys = qty ? [{ id: nid(), date: today(), qty, price: o.price || 0, init: 1 }] : [];
           save({ t: 'comp', cat: o.cat || 'Pulver', name: o.name, notes: o.notes, buys, use: [] }).then(() => toast('Komponente angelegt'));
         } else save(Object.assign(clone(c), { cat: o.cat || c.cat, name: o.name, notes: o.notes })).then(() => toast('Gespeichert'));
       }
@@ -3874,16 +4923,64 @@
         const u = compUnit(c), st = compStock(c), uc = unitCost(c);
         let h = '<div class="sheet-title"><h3>' + esc(c.name) + '</h3><p>' + esc(c.cat) + (c.notes ? ' · ' + esc(c.notes) : '') + '</p></div>';
         h += '<div class="tiles"><div class="tile' + (st < 0 ? ' bad' : '') + '"><b>' + fq(st, u) + '</b><span>Bestand in ' + u + '</span></div><div class="tile"><b>' + (uc != null ? eur(uc) : '–') + '</b><span>pro ' + (u === 'g' ? 'Gramm' : 'Stück') + '</span></div><div class="tile"><b>' + fq(sum(usesOf(c), (x) => x.qty), u) + '</b><span>verbraucht</span></div></div>';
-        h += '<div class="btns"><button type="button" class="btn" data-act="buy:' + esc(id) + '">' + I.plus + ' Zugang</button><button type="button" class="btn tint" data-act="corr:' + esc(id) + '">Bestand korrigieren</button></div>';
-        h += sec('Zugänge') + buysListHTML(c, u);
+        h += '<div class="btns"><button type="button" class="btn" data-act="buy:' + esc(id) + '">' + I.plus + ' Zugang</button><button type="button" class="btn tint" data-act="corr:' + esc(id) + '">' + I.tune + ' Korrigieren</button></div>';
+        h += secF('Zugänge') + buysListHTML(c, u);
         const uses = usesOf(c).slice().sort((a, b) => String(b.date || '').localeCompare(String(a.date || '')));
-        if (uses.length) h += sec('Verbrauch beim Laden') + '<div class="group">' + uses.slice(0, 15).map((x) => { const l = G(x.lid); return '<div class="row"><div class="main"><div class="t">' + esc(l ? loadName(l) : 'Ladung gelöscht') + '</div><div class="s">' + fd(x.date) + '</div></div><div class="end"><div class="v">−' + fq(x.qty, u) + ' ' + u + '</div></div></div>'; }).join('') + '</div>';
+        if (uses.length) h += secF('Verbrauch beim Laden') + '<div class="group">' + uses.slice(0, 15).map((x) => { const l = G(x.lid); return '<div class="row"><div class="main"><div class="t">' + esc(l ? loadName(l) : 'Ladung gelöscht') + '</div><div class="s">' + fd(x.date) + '</div></div><div class="end"><div class="v">−' + fq(x.qty, u) + ' ' + u + '</div></div></div>'; }).join('') + '</div>';
         return h;
       }
     });
   }
 
   /* ================= Wiederladen ================= */
+  /* Ladungsformular: Pulverkatalog am Feld Pulver und Auswahl aus den Ladedaten im Tool. */
+  function loadFormMount(root) {
+    const q = (k) => root.querySelector('[data-k="' + k + '"]');
+    const pwf = q('powder'), pb = document.createElement('button');
+    pb.type = 'button'; pb.className = 'btn sm tint'; pb.style.margin = '0 16px 12px'; pb.textContent = 'Pulverkatalog öffnen';
+    pb.addEventListener('click', () => pwCatalog({ use: (p) => { pwf.value = ibPwLabel(p); pwf.dispatchEvent(new Event('input', { bubbles: true })); } }));
+    pwf.closest('.fld').appendChild(pb);
+    const box = document.createElement('div');
+    box.className = 'ld-box'; box.setAttribute('data-ldbox', '');
+    pwf.closest('.fld').appendChild(box);
+    let applied = null;
+    const val = (k, v) => { const el = q(k); el.value = typeof v === 'number' ? fmtIn(v) : v; return el.value; };
+    /* Übernommene Herstellerwerte gelten nur für genau dieses Kaliber, Pulver und Gewicht: ändert sich eins davon, werden sie wieder entfernt. */
+    const drop = () => {
+      if (!applied) return;
+      if (q('cal').value === applied.cal && pwf.value === applied.pw && q('gr').value === applied.gr) return;
+      let n = 0;
+      Object.keys(applied.set).forEach((k) => { const el = q(k); if (el.value === applied.set[k]) { el.value = ''; n++; } });
+      applied = null;
+      if (n) toast('Übernommene Ladedaten entfernt, sie passen nicht mehr');
+    };
+    const remember = (set) => { applied = { cal: q('cal').value, pw: pwf.value, gr: q('gr').value, set }; };
+    const redraw = ibLdPicker(box, {
+      cal: () => { const k = ibCalFor(q('cal').value); return k ? k.key : ''; },
+      pw: () => pwf.value,
+      gr: () => { const n = parseNum(q('gr').value, false); return Number.isNaN(n) ? 0 : n || 0; },
+      pick: (x) => {
+        const set = {};
+        set.bullet = val('bullet', x.name); val('gr', x.gr);
+        set.charge = val('charge', x.start);
+        set.oal = val('oal', x.col);
+        set.v0s = val('v0s', x.vS);
+        set.src = val('src', ibLdSrcTxt(x));
+        remember(set);
+        toast('Startladung ' + nd(x.start, x.sg ? 2 : 1) + ' gr eingetragen');
+      },
+      own: (l) => {
+        const set = {};
+        set.bullet = val('bullet', l.bullet || ''); val('gr', +l.gr);
+        set.charge = val('charge', +l.charge);
+        if (+l.oal) set.oal = val('oal', +l.oal);
+        set.src = val('src', 'Eigene freigegebene Ladung' + (l.src ? ' (Quelle: ' + l.src + ')' : ''));
+        remember(set);
+        toast('Eigene Ladung übernommen');
+      }
+    });
+    ['cal', 'gr', 'powder'].forEach((k) => q(k).addEventListener('input', () => { drop(); redraw(); }));
+  }
   function loadForm(l) {
     const isNew = !l;
     openForm({
@@ -3895,6 +4992,7 @@
         { h: 'Herkunft', fields: [{ k: 'src', l: 'Quelle', req: 1, ph: 'Ladetabelle, Ausgabe, Seite', hint: 'Pflichtfeld: woher stammen die Daten?' }, { k: 'status', l: 'Status', type: 'seg', opts: ['Test', 'Freigegeben', 'Verworfen'] }, { k: 'notes', l: 'Notizen', type: 'textarea' }] }
       ],
       values: l ? clone(l) : { status: 'Test' },
+      mount: loadFormMount,
       onDelete: isNew ? null : () => removeRec(l.id, 'Ladung gelöscht'),
       deleteLabel: 'Ladung löschen',
       deleteMsg: 'Geladene Munition und Chrono-Messungen bleiben erhalten.',
@@ -3917,7 +5015,10 @@
         const kv = [['Geschossgewicht', l.gr ? nd(l.gr, 1) + ' gr' : ''], ['Pulver', l.powder], ['Pulvermenge', l.charge ? nd(l.charge, 2) + ' gr (' + nd(l.charge * GR_TO_G, 3) + ' g)' : ''], ['Zündhütchen', l.primer], ['Patronenlänge', l.oal ? nd(l.oal, 2) + ' mm' : ''], ['v0 laut Quelle', +l.v0s ? nd(l.v0s, 1) + ' m/s' : ''], ['Quelle', l.src]].filter((x) => x[1]);
         h += '<div class="group">' + kv.map((x) => '<div class="kv"><span>' + x[0] + '</span><b>' + esc(x[1]) + '</b></div>').join('') + '</div>';
         if (l.notes) h += '<div class="card" style="margin-top:12px;white-space:pre-wrap;font-size:16px">' + esc(l.notes) + '</div>';
-        h += '<div class="btns"><button type="button" class="btn" data-act="batch:' + esc(id) + '">' + I.plus + ' Charge laden</button><button type="button" class="btn tint" data-act="newChr:' + esc(id) + '">' + I.gauge + ' Chrono-Messung</button></div>';
+        h += '<div class="btns"><button type="button" class="btn" data-act="batch:' + esc(id) + '">' + I.plus + ' Charge laden</button><button type="button" class="btn tint" data-act="newChr:' + esc(id) + '">' + I.gauge + ' Chrono</button></div>';
+        const ic = G(l.ibc);
+        h += ic ? '<div class="group" style="margin-top:12px"><button type="button" class="row" data-act="showCalc:' + esc(ic.id) + '"><span class="ico acc">' + I.gauge + '</span><div class="main"><div class="t">Zur Rechnung</div><div class="s">' + esc('Ladeleiter' + (l.step != null ? ', Stufe ' + (+l.step + 1) : '') + ' · Rechnung, keine Ladeangabe') + '</div></div>' + I.chev + '</button></div>'
+          : (ibCalFor(l.cal) ? '<div class="group" style="margin-top:12px"><button type="button" class="row" data-act="calcFromLoad:' + esc(id) + '"><span class="ico acc">' + I.gauge + '</span><div class="main"><div class="t">Im Rechner ansehen</div><div class="s">v0, Druck und Füllgrad rechnerisch</div></div>' + I.chev + '</button></div>' : '');
         const bs = (Array.isArray(l.batches) ? l.batches : []).slice().sort((a, b) => String(b.date || '').localeCompare(String(a.date || '')));
         if (bs.length) {
           h += sec('Geladene Chargen', '<span class="meta">' + n0(sum(bs, (b) => b.qty)) + ' Patronen</span>') + '<div class="group">' + bs.map((b) => {
@@ -3946,12 +5047,25 @@
             const rf = recoilFactor(g), r = recoilOf(+l.gr, +l.charge, +l.v0s, gm.kg, rf.f);
             if (r) rec.push('<div class="row"><div class="main"><div class="t">' + esc(g.name) + '</div><div class="s">' + esc('v0 ' + nd(l.v0s, 1) + ' m/s laut Quelle · ' + nfx(gm.kg, 2) + ' kg') + '</div></div><div class="end"><div class="v">' + nfx(r.e, 1) + ' J</div><div class="vs">' + nfx(r.v, 2) + ' m/s</div></div></div>');
           });
-          h += sec('Rückstoß (Näherung)') + (rec.length ? '<div class="group">' + rec.join('') + '</div>' : '<div class="card c-sec" style="font-size:15px">Für den Rückstoß braucht die App das Gewicht der Waffe (Waffe › Bearbeiten) und eine v0: aus einer Chrono-Messung mit dieser Waffe oder als „v0 laut Quelle“ in der Ladung.</div>') +
+          h += secF('Rückstoß (Näherung)') + (rec.length ? '<div class="group">' + rec.join('') + '</div>' : '<div class="card c-sec" style="font-size:15px">Für den Rückstoß braucht die App das Gewicht der Waffe (Waffe › Bearbeiten) und eine v0: aus einer Chrono-Messung mit dieser Waffe oder als „v0 laut Quelle“ in der Ladung.</div>') +
             note('Freier Rückstoß nach der SAAMI-Formel aus Geschossgewicht, Pulvermenge, v0 und der Masse der Waffe samt Optik aus dem Katalog. Nur eine Näherung aus deinen Einträgen, kein Ladungsvorschlag. Eine Messung antippen zeigt die Rechnung.');
         }
         return h;
       }
     });
+  }
+  /* Passende Komponente zur Ladung vorschlagen, nur bei eindeutigem Treffer. */
+  function compGuess(cat, l) {
+    const cs = live('comp').filter((c) => c.cat === cat);
+    const nn = (x) => String(x || '').toLowerCase().replace(/[^a-z0-9äöü]+/g, ' ').trim();
+    let hits = [];
+    if (cat === 'Pulver') { const p = ibPwFor(l.powder); hits = p ? cs.filter((c) => { const q = ibPwFor(c.name); return q && q.id === p.id; }) : []; }
+    if (cat === 'Geschoss' && l.bullet) {
+      const tok = nn(l.bullet).split(' ').filter(Boolean);
+      hits = cs.filter((c) => { const n = ' ' + nn(c.name) + ' '; if (!tok.every((t) => n.indexOf(' ' + t + ' ') >= 0)) return false; const m = n.match(/ (\d{2,3}) ?gr /); return !m || !+l.gr || +m[1] === Math.round(+l.gr); });
+    }
+    if (cat === 'Zündhütchen' && l.primer) { const t = nn(l.primer); hits = cs.filter((c) => nn(c.name).indexOf(t) >= 0 || t.indexOf(nn(c.name)) >= 0); }
+    return hits.length === 1 ? hits[0].id : '';
   }
   function batchForm(lid) {
     const l = G(lid);
@@ -3970,7 +5084,7 @@
         { h: 'Komponenten abbuchen', fields: [{ k: 'pw', l: 'Pulver', type: 'select', opts: compOpts('Pulver') }, { k: 'bu', l: 'Geschosse', type: 'select', opts: compOpts('Geschoss') }, { k: 'pr', l: 'Zündhütchen', type: 'select', opts: compOpts('Zündhütchen') }, { k: 'br', l: 'Hülsen-Charge', type: 'select', opts: brassOpts() }], foot: 'Leer lassen, was du nicht im Lager führst.' }
       ],
       tail: '<div class="calc" data-calc></div>',
-      values: { date: today(), aid: def ? def.id : 'new', pw: G(lc.pw) ? lc.pw : '', bu: G(lc.bu) ? lc.bu : '', pr: G(lc.pr) ? lc.pr : '', br: G(lc.br) ? lc.br : '' },
+      values: { date: today(), aid: def ? def.id : 'new', pw: G(lc.pw) ? lc.pw : compGuess('Pulver', l), bu: G(lc.bu) ? lc.bu : compGuess('Geschoss', l), pr: G(lc.pr) ? lc.pr : compGuess('Zündhütchen', l), br: G(lc.br) ? lc.br : '' },
       mount(root) {
         const box = root.querySelector('[data-calc]');
         const upd = () => {
@@ -4060,6 +5174,12 @@
     const isNew = !c;
     const pre = G(lidPreset);
     const v = c ? Object.assign(clone(c), { vs: (Array.isArray(c.v) ? c.v : []).map((x) => fmtIn(x)).join(' ') }) : { date: today(), unit: 'ms', lid: pre ? pre.id : '', gr: pre ? pre.gr : null, aid: pre ? ((live('ammo').find((a) => a.lid === pre.id) || {}).id || '') : '' };
+    /* Neue Messung zu einer Ladung: Waffe vorschlagen, wenn genau eine Waffe dieses Kaliber hat (oder die zuletzt mit der Ladung gemessene). */
+    if (isNew && pre && !v.gid) {
+      const last = live('chr').filter((x) => x.lid === pre.id && G(x.gid)).sort((a, b) => String(b.date).localeCompare(String(a.date)))[0];
+      const k = ibCalFor(pre.cal), gs = live('gun').filter((g) => k && ibCalFor(g.cal) && ibCalFor(g.cal).key === k.key);
+      v.gid = last ? last.gid : gs.length === 1 ? gs[0].id : '';
+    }
     openForm({
       title: isNew ? 'Chrono-Messung' : 'Messung bearbeiten',
       sections: [
@@ -4100,12 +5220,20 @@
         h += '<div class="tiles" style="margin-top:10px"><div class="tile"><b>' + nfx(s.sd, 1) + '</b><span>SD m/s (' + nfx(s.sdF, 1) + ' fps)</span></div><div class="tile"><b>' + nfx(s.es, 1) + '</b><span>ES m/s (' + nfx(s.esF, 1) + ' fps)</span></div><div class="tile"><b>' + (s.pf ? nfx(s.pf, 1) : '–') + '</b><span>Power Factor</span></div></div>';
         if (g && (g.barrel || g.ported || g.comp)) h += '<div class="group" style="margin-top:12px"><div class="kv"><span>Waffe</span><b>' + esc([g.name, g.barrel ? nd(g.barrel, 1) + ' mm Lauf' : '', g.ported ? 'Ports' : '', g.comp ? 'Kompensator' : ''].filter(Boolean).join(' · ')) + '</b></div></div>';
         h += sec('Einzelwerte', '<span class="meta">' + s.n + ' Schuss · ' + (c.unit === 'fps' ? 'fps' : 'm/s') + '</span>') + '<div class="card"><div class="splits" style="margin-top:0">' + s.raw.map((x) => '<span>' + nd(x, 1) + '</span>').join('') + '</div></div>';
-        h += '<p class="c-sec" style="font-size:13px;margin:12px 4px 0">Power Factor = Geschossgewicht in grain × v0 in fps ÷ 1000' + (c.gr ? ' (hier ' + nd(c.gr, 1) + ' gr)' : ', Geschossgewicht fehlt') + '. Die Mindestwerte deiner Division stehen im aktuellen Regelwerk.</p>';
+        h += '<p class="c-sec" style="font-size:13px;margin:12px 4px 0">Power Factor = Geschossgewicht in grain × v0 in fps ÷ 1000' + (s.gr ? ' (hier ' + nd(s.gr, 1) + ' gr)' : ', Geschossgewicht fehlt') + '.</p>';
+        /* IPSC Kurzwaffe: Minor 125 in allen Divisionen, Major 160 (Open) bzw. 170 (Standard, Classic, Revolver). Production und Optics nur Minor. */
+        if (s.pf && (!g || g.kind === 'Kurzwaffe')) {
+          const lim = [['Minor', 'alle Divisionen', 125], ['Major', 'Open', 160], ['Major', 'Standard, Classic, Revolver', 170]];
+          h += sec('IPSC Kurzwaffe', '<span class="meta">Mindest-PF</span>') + '<div class="group">' + lim.map((x) => {
+            const d = s.pf - x[2], ok = d >= 0;
+            return '<div class="row"><div class="main"><div class="t">' + x[0] + ' ' + x[2] + '</div><div class="s">' + esc(x[1]) + '</div></div><div class="end"><div class="v ' + (ok ? (d < 3 ? 'c-warn' : 'c-ok') : 'c-bad') + '">' + (d >= 0 ? '+' : '−') + nfx(Math.abs(d), 1) + '</div><div class="vs">' + (ok ? (d < 3 ? 'knapp' : 'erreicht') : 'darunter') + '</div></div></div>';
+          }).join('') + '</div>' + note('Gewertet wird der Chrono beim Match, nicht dein eigener. Kälte, anderer Chrono oder anderes Los senken v0 oft um einige m/s, unter 3 PF Reserve steht deshalb „knapp“. Für Major in Open gilt zusätzlich ein Mindestgeschossgewicht von 120 gr. Maßgeblich ist das aktuelle IPSC-Regelwerk.');
+        }
         const ld = G(c.lid);
         if (ld && +ld.charge > 0) {
           const gm = gunMass(g), grb = +c.gr || +ld.gr;
           const rf = g ? recoilFactor(g) : null, r = gm && grb ? recoilOf(grb, +ld.charge, s.mean, gm.kg, rf.f) : null;
-          h += sec('Rückstoß (Näherung)') + (r ? '<div class="tiles t2"><div class="tile"><b>' + nfx(r.e, 1) + ' J</b><span>Rückstoßenergie</span></div><div class="tile"><b>' + nfx(r.v, 2) + ' m/s</b><span>Rückstoßgeschwindigkeit</span></div></div>' +
+          h += secF('Rückstoß (Näherung)') + (r ? '<div class="tiles t2"><div class="tile"><b>' + nfx(r.e, 1) + ' J</b><span>Rückstoßenergie</span></div><div class="tile"><b>' + nfx(r.v, 2) + ' m/s</b><span>Rückstoßgeschwindigkeit</span></div></div>' +
             recoilNoteHTML(g, gm, rf, 'Grundlage: ' + nd(grb, 1) + ' gr Geschoss und ' + nd(ld.charge, 2) + ' gr Pulver laut Ladung, v0 ' + nfx(s.mean, 1) + ' m/s aus dieser Messung.') :
             '<div class="card c-sec" style="font-size:15px">' + (!g ? 'Wähl in der Messung die Waffe aus, dann rechnet die App den Rückstoß.' : !gm ? 'Trag bei ' + esc(g.name) + ' das Gewicht ein (Waffe › Bearbeiten), dann rechnet die App den Rückstoß.' : 'Für den Rückstoß fehlt das Geschossgewicht.') + '</div>');
         }
@@ -4114,6 +5242,758 @@
     });
   }
 
+
+  /* ================= Ladungsrechner (Innenballistik) ================= */
+  /* Stützstellen für Pulver ohne Abgleich: Lebhaftigkeit und Progressivität der Reload-Swiss-Pulver,
+     ermittelt am Modell aus den druckgemessenen Herstellerdaten (Median je Pulver), über die Abbrandreihenfolge. */
+  let IB_ANCH = [[13, 43.9, -1.25], [62, 24.85, -0.66], [92, 15.63, -0.44], [153, 5.59, -0.18], [175, 4.75, 0.58], [188, 4.33, 1.35], [201, 4.03, 0.53], [205, 3.9, 0.77], [234, 3.27, 1.68]];
+  /* Abweichung der Rechnung gegenüber 106 druckgemessenen Herstellerladungen (90 % der Fälle lagen innerhalb).
+     vp: Abgleich auf v0+Druck der Maximalladung, v: nur auf v0, none: ohne Abgleich (mit Richtwert-Hülsenvolumen deutlich mehr). */
+  let IB_ERR = { vp: { v: 7, p: 24 }, v: { v: 7, p: 25 }, own: { v: 4, p: 25 }, ref: { v: 6, p: 30 }, pw: { v: 8, p: 35 }, none: { v: 11, p: 50 } };
+
+  function ibPrior(pw) {
+    const a = IB_ANCH, r = pw ? pw.rank : 150;
+    let i = 0;
+    while (i < a.length - 2 && r > a[i + 1][0]) i++;
+    const p0 = a[i], p1 = a[i + 1], t = (r - p0[0]) / (p1[0] - p0[0]);
+    const Ba = Math.exp(Math.log(p0[1]) + t * (Math.log(p1[1]) - Math.log(p0[1])));
+    const k = Math.max(-1.5, Math.min(1.5, p0[2] + Math.max(0, Math.min(1, t)) * (p1[2] - p0[2])));
+    return { Ba, k };
+  }
+  /* Geschosslänge schätzen (mm), wenn nicht gemessen. */
+  const IB_BTYP = [['fmj', 'Vollmantel rund (FMJ/RN)', 1, 'FMJ'], ['tc', 'Kegelstumpf/Flachkopf (TC/FP)', 0.95, 'TC'], ['hp', 'Hohlspitz (JHP)', 0.97, 'JHP'], ['lead', 'Blei/beschichtet (Coated)', 0.97, 'Coated'], ['plated', 'Galvanisiert (Plated)', 1, 'Plated'],
+    ['match', 'Match (HPBT/ELD)', 1.03, 'Match'], ['hunt', 'Jagd/Teilmantel', 0.97, 'Jagd'], ['mono', 'Vollkupfer/monolithisch', 1.12, 'Monolith'], ['sub', 'Subsonic', 1.03, 'Subsonic']];
+  const IB_BMAKERS = ['H&N', 'Speer', 'Sierra', 'Hornady', 'Campro', 'Ares', 'RWS', 'Fiocchi', 'Blue Bullets', 'Lapua', 'Berger', 'Barnes', 'Nosler', 'Norma'];
+  function ibBlenEst(gr, d, pistol, typ) {
+    const di = d / 25.4, kk = gr / (di * di), t = IB_BTYP.find((x) => x[0] === typ);
+    const L = (pistol ? 0.05 + 5.5e-4 * kk : 0.25 + 5.4e-4 * kk) * (t ? t[2] : typ === true ? 1.12 : 1);
+    return Math.round(L * 25.4 * 10) / 10;
+  }
+  const ibCal = (c) => IB_CAL_BY[c.cal] || IB_CAL_BY['9luger'];
+  const ibPw = (c) => IB_PW_BY[c.pw] || null;
+  const ibBlen = (c) => +c.blen > 0 ? +c.blen : ibBlenEst(+c.gr, ibCal(c).d, ibCal(c).pistol, c.btyp || (c.mono ? 'mono' : ''));
+  const ibBName = (c) => [c.bmaker, (IB_BTYP.find((x) => x[0] === c.btyp) || [])[3], c.bname].filter(Boolean).join(' ');
+  /* Eingaben für das Modell. o: { barrel, col, cap } überschreiben die Werte der Rechnung. */
+  function ibInputs(c, gr, o) {
+    o = o || {};
+    const k = ibCal(c), pw = ibPw(c);
+    return {
+      d: k.d / 1000, L3: k.L3 / 1000, Vc: (o.cap || +c.cap || k.cap) * IB.CM3_PER_GRH2O * 1e-6,
+      Lb: (o.barrel || +c.barrel || k.barrel) / 1000, coal: (o.col || +c.col || k.L6) / 1000, lb: ibBlen(c) / 1000,
+      m: +c.gr * IB.GR, w: gr * IB.GR, q: pw ? pw.q : 3900, pistol: k.pistol
+    };
+  }
+  /* Aktiver Abgleich: eigene Messungen, Herstellerdaten oder Schätzung. */
+  function ibCoef(c) {
+    if (c.useOwn && c.own && c.own.Ba) return { Ba: c.own.Ba, k: c.own.k, how: 'own' };
+    if (c.fit && c.fit.Ba) return { Ba: c.fit.Ba, k: c.fit.k, how: c.fit.how };
+    const rc = IB_REF_COEF[c.cal + '|' + c.pw];
+    if (rc) return { Ba: rc[0], k: rc[1], how: 'ref', n: rc[2] };
+    const pw = ibPw(c), p = ibPrior(pw);
+    return { Ba: p.Ba, k: p.k, how: pw && IB_ANCH.some((a) => a[0] === pw.rank) && pw.brand === 'Reload Swiss' ? 'pw' : 'none' };
+  }
+  function ibRun(c, gr, o, trace) {
+    const cf = ibCoef(c);
+    const key = 'ib|' + c.id + '|' + (c.u || '') + '|' + gr.toFixed(3) + '|' + JSON.stringify(o || {}) + '|' + cf.Ba + '|' + cf.k + (trace ? '|t' : '');
+    return memo(key, () => IB.sim(Object.assign(ibInputs(c, gr, o), { Ba: cf.Ba, lam: cf.k, trace: !!trace })));
+  }
+  const ibBar = (r) => r.pmax / 1e5;
+  /* Abgleich an den Herstellerdaten. */
+  function ibFit(c) {
+    const s = c.src || {}, k = ibCal(c);
+    if (!(+s.max > 0 && +s.vMax > 0)) return null;
+    const o = { barrel: +s.barrel || k.barrel, col: +s.col || +c.col || k.L6 };
+    const P = Object.assign(ibInputs(c, +s.max, o), { tolV: 0.05, tolP: 0.002 });
+    if (P.w / 1600 >= IB.geo(P).V0 * 0.98) return { err: 'Die Maximalladung passt mit diesem Hülsenvolumen nicht in die Hülse.' };
+    const pr = ibPrior(ibPw(c));
+    let f = null, how = 'v';
+    if (+s.pMax > 0) { f = IB.fitBaLam(P, +s.vMax, +s.pMax * 1e5); if (f && !f.edge) how = 'vp'; }
+    if (!f || f.edge) f = IB.fitBa(P, +s.vMax, f ? f.lam : pr.k);
+    if (!f || f.short) return { err: 'Die v0 der Quelle ist mit diesen Angaben nicht erreichbar. Prüf Hülsenvolumen, Lauf- und Patronenlänge.' };
+    const out = { Ba: f.Ba, k: f.lam, how, at: today(), vM: f.r.v0, pM: ibBar(f.r) };
+    if (+s.start > 0) {
+      const r = IB.sim(Object.assign(ibInputs(c, +s.start, o), { Ba: f.Ba, lam: f.lam }));
+      if (!r.err) { out.vS = r.v0; out.pS = ibBar(r); }
+    }
+    return out;
+  }
+  /* Abgleich an eigenen Chrono-Messungen der Leiter (nur Lebhaftigkeit, Progressivität bleibt). */
+  function ibOwnPts(c) {
+    const lad = c.ladder;
+    if (!lad || !Array.isArray(lad.lids)) return [];
+    return lad.lids.map((lid, i) => {
+      const l = G(lid);
+      if (!l) return null;
+      const vs = [];
+      live('chr').filter((x) => x.lid === lid && (!c.gid || !x.gid || x.gid === c.gid)).forEach((x) => (Array.isArray(x.v) ? x.v : []).forEach((v) => { if (+v > 0) vs.push(x.unit === 'fps' ? v * 0.3048 : +v); }));
+      if (!vs.length) return { i, lid, gr: +l.charge, n: 0 };
+      const n = vs.length, mean = vs.reduce((a, b) => a + b, 0) / n;
+      const sd = n > 1 ? Math.sqrt(vs.reduce((a, b) => a + (b - mean) * (b - mean), 0) / (n - 1)) : 0;
+      return { i, lid, gr: +l.charge, n, mean, sd, es: Math.max.apply(null, vs) - Math.min.apply(null, vs) };
+    }).filter(Boolean);
+  }
+  /* Leiterstufen plus einzelne Ladungen mit gleichem Kaliber, Pulver, Geschossgewicht (±1 gr) und Patronenlänge (±0,3 mm). */
+  function ibOwnPtsAll(c) {
+    const pts = ibOwnPts(c), seen = new Set(pts.map((p) => p.lid));
+    live('load').forEach((l) => {
+      if (seen.has(l.id) || !(+l.charge > 0)) return;
+      const kc = ibCalFor(l.cal), pw = ibPwFor(l.powder);
+      if (!kc || kc.key !== c.cal || !pw || pw.id !== c.pw || Math.abs(+l.gr - +c.gr) > 1) return;
+      if (+l.oal && +c.col && Math.abs(+l.oal - +c.col) > 0.3) return;
+      const vs = [];
+      live('chr').filter((x) => x.lid === l.id && (!c.gid || !x.gid || x.gid === c.gid)).forEach((x) => (Array.isArray(x.v) ? x.v : []).forEach((v) => { if (+v > 0) vs.push(x.unit === 'fps' ? v * 0.3048 : +v); }));
+      if (!vs.length) return;
+      const n = vs.length, mean = vs.reduce((a, b) => a + b, 0) / n;
+      const sd = n > 1 ? Math.sqrt(vs.reduce((a, b) => a + (b - mean) * (b - mean), 0) / (n - 1)) : 0;
+      pts.push({ i: -1, lid: l.id, gr: +l.charge, n, mean, sd, es: Math.max.apply(null, vs) - Math.min.apply(null, vs), single: true });
+    });
+    return pts;
+  }
+  function ibFitOwn(c) {
+    const pts = ibOwnPtsAll(c).filter((p) => p.n);
+    if (pts.length < 2 && !(pts.length === 1 && pts[0].n >= 5)) return null;
+    const k = c.fit && c.fit.Ba ? c.fit.k : ibPrior(ibPw(c)).k;
+    const err = (lb) => pts.reduce((a, p) => { const r = IB.sim(Object.assign(ibInputs(c, p.gr), { Ba: Math.exp(lb), lam: k })); return a + (r.err ? 1e6 : (r.v0 - p.mean) * (r.v0 - p.mean) * p.n); }, 0);
+    let lo = Math.log(0.3), hi = Math.log(3000);
+    const gr = (Math.sqrt(5) - 1) / 2;
+    let x1 = hi - gr * (hi - lo), x2 = lo + gr * (hi - lo), f1 = err(x1), f2 = err(x2);
+    for (let i = 0; i < 40; i++) {
+      if (f1 < f2) { hi = x2; x2 = x1; f2 = f1; x1 = hi - gr * (hi - lo); f1 = err(x1); } else { lo = x1; x1 = x2; f1 = f2; x2 = lo + gr * (hi - lo); f2 = err(x2); }
+    }
+    const lb = (lo + hi) / 2, n = pts.reduce((a, p) => a + p.n, 0);
+    return { Ba: Math.exp(lb), k, n: pts.length, rms: Math.sqrt(err(lb) / n), at: today() };
+  }
+
+  /* ---------- Liste ---------- */
+  function calcView() {
+    const cs = live('ibc').sort((a, b) => String(b.mod || '').localeCompare(String(a.mod || '')));
+    let h = safeNote('Rechnung ist keine Ladeempfehlung', 'Der Rechner zeigt, wie sich v0 und Druck rechnerisch verhalten. Geladen wird nur nach Herstellerdaten: mit der Startladung beginnen, in kleinen Stufen steigern, auf Druckzeichen achten und die Maximalladung nie überschreiten.');
+    h += '<div class="group" style="margin-top:12px"><button type="button" class="row" data-act="pwCat"><span class="ico acc">' + I.drop + '</span><div class="main"><div class="t">Pulverkatalog</div><div class="s">' + IB_PW.length + ' Pulver, ' + PW_ORDER.length + ' Hersteller</div></div>' + I.chev + '</button></div>';
+    if (!cs.length) return h + '<div style="margin-top:12px">' + emptyHTML(I.gauge, 'Noch keine Rechnung', 'Kaliber, Geschoss, Pulver und die Werte aus der Ladetabelle eintragen. Der Rechner gleicht das Pulver an der Quelle ab und zeigt v0, Spitzendruck, Füllgrad und Abbrand über die ganze Leiter.', '<button type="button" class="btn" data-act="newCalc">' + I.plus + ' Rechnung anlegen</button>') + '</div>';
+    h += sec('Rechnungen') + '<div class="group">' + cs.map(calcRow).join('') + '</div>';
+    return h + note('Modell nach NATO STANAG 4367 (thermodynamisch, globale Parameter), abgestimmt an druckgemessenen Ladedaten von Reload Swiss.');
+  }
+  function calcRow(c) {
+    const k = ibCal(c), pw = ibPw(c), cf = ibCoef(c), r = +c.charge > 0 ? ibRun(c, +c.charge) : null;
+    const pc = r && !r.err ? ibBar(r) / k.pmax : 0;
+    const est = cf.how === 'none' || cf.how === 'pw';
+    const chip = est ? '<span class="chip warn ico-chip" title="Schätzung ohne Herstellerdaten" aria-label="Schätzung">' + I.warn + '</span>' : '<span class="chip ok ico-chip" title="abgeglichen" aria-label="abgeglichen">' + I.check + '</span>';
+    const ok = r && !r.err;
+    return '<button type="button" class="row" data-act="showCalc:' + esc(c.id) + '"><span class="ico acc">' + I.gauge + '</span><div class="main"><div class="t tf"><span>' + esc((pw ? ibPwLabel(pw) : 'Pulver?') + (+c.charge ? ' · ' + nd(c.charge, 2) + ' gr' : '')) + '</span>' + chip + '</div><div class="s">' +
+      esc(k.name + ' · ' + nd(c.gr, 0) + ' gr' + (ibBName(c) ? ' ' + ibBName(c) : '')) + '</div></div>' +
+      (ok ? '<div class="end"><div class="v">' + n0(r.v0) + '</div><div class="vs' + (pc > 1 ? ' c-bad' : pc > 0.9 ? ' c-warn' : '') + '">m/s · ' + n0(pc * 100) + ' %</div></div>' : '') + I.chev + '</button>';
+  }
+
+  /* ---------- Formular ---------- */
+  function ibPwOpts() {
+    const out = [['', '– Pulver wählen –']];
+    PW_ORDER.forEach((b) => {
+      const items = IB_PW.filter((p) => p.brand === b && !p.shot).sort((x, y) => x.rank - y.rank).map((p) => [p.id, ibPwLabel(p) + (p.old ? ' (läuft aus)' : '')]);
+      if (items.length) out.push({ group: b, items });
+    });
+    return out;
+  }
+  function calcForm(c, preset) {
+    const isNew = !c;
+    const sr = (c && c.src) || {};
+    const v = c ? Object.assign(clone(c), { sTxt: sr.txt, sStart: sr.start, sVStart: sr.vStart, sPStart: sr.pStart, sMax: sr.max, sVMax: sr.vMax, sPMax: sr.pMax, sBarrel: sr.barrel, sCol: sr.col }) : Object.assign({ cal: '9luger', btyp: 'fmj' }, preset || {});
+    if (isNew && !v.gid) {
+      const g = live('gun').find((x) => ibCalFor(x.cal) && (!preset || !preset.cal || ibCalFor(x.cal).key === preset.cal));
+      if (g) { v.gid = g.id; v.cal = ibCalFor(g.cal).key; if (+g.barrel) v.barrel = +g.barrel; }
+    }
+    const k0 = IB_CAL_BY[v.cal] || IB_CAL[0];
+    if (!v.barrel) v.barrel = k0.barrel;
+    const more = !!(c && (+c.cap || +c.blen || sr.txt || +sr.vMax));
+    openForm({
+      title: isNew ? 'Neue Rechnung' : 'Rechnung bearbeiten',
+      sections: [
+        { h: 'Waffe', fields: [
+          { k: 'gid', l: 'Waffe', type: 'select', opts: gunOpts('– ohne Waffe –'), missing: '– gelöschte Waffe –' },
+          { k: 'cal', l: 'Kaliber', type: 'select', req: 1, opts: IB_CAL.map((x) => [x.key, x.name]) },
+          { k: 'barrel', l: 'Lauflänge', type: 'num', req: 1, min: 20, unit: 'mm', hint: 'Ab Stoßboden, aus der Waffe übernommen.' }
+        ] },
+        { h: 'Geschoss', fields: [
+          { k: 'bmaker', l: 'Hersteller', ph: 'z. B. Speer', chips: IB_BMAKERS },
+          { k: 'btyp', l: 'Typ', type: 'select', opts: IB_BTYP.map((x) => [x[0], x[1]]) },
+          { k: 'gr', l: 'Gewicht', type: 'num', req: 1, min: 10, unit: 'gr' }
+        ] },
+        { h: 'Ladung', fields: [
+          { k: 'pw', l: 'Pulver', type: 'select', req: 1, opts: ibPwOpts(), missing: c && ibPw(c) ? ibPwLabel(ibPw(c)) : '' },
+          { k: 'charge', l: 'Ladungsgewicht', type: 'num', req: 1, min: 0.1, unit: 'gr' },
+          { k: 'col', l: 'Patronenlänge gemessen', type: 'num', req: 1, min: 10, unit: 'mm', hint: 'Fertige Patrone mit dem Messschieber. Daraus ergibt sich die Setztiefe.' }
+        ] },
+        { pre: '<details class="ib-more"' + (more ? ' open' : '') + '><summary>Genauer rechnen (optional)</summary>', h: 'Messwerte', fields: [
+          { k: 'cap', l: 'Hülsenvolumen gemessen', type: 'num', min: 1, unit: 'gr H₂O', ph: nd(k0.cap, 1), hint: 'Größter Einfluss auf den Druck. Abgefeuerte Hülse randvoll Wasser, Gewichtsdifferenz in grain. Leer: Richtwert des Kalibers.' },
+          { k: 'blen', l: 'Geschosslänge gemessen', type: 'num', min: 3, unit: 'mm', hint: 'Leer: aus Gewicht und Typ geschätzt.' }
+        ] },
+        { h: 'Ladetabelle', fields: [
+          { k: 'sTxt', l: 'Quelle', ph: 'Hersteller, Ausgabe, Seite' },
+          { k: 'sStart', l: 'Startladung', type: 'num', min: 0.1, unit: 'gr' }, { k: 'sVStart', l: 'v0 Startladung', type: 'num', min: 50, unit: 'm/s' }, { k: 'sPStart', l: 'Druck Startladung', type: 'num', min: 50, unit: 'bar' },
+          { k: 'sMax', l: 'Maximalladung', type: 'num', min: 0.1, unit: 'gr' }, { k: 'sVMax', l: 'v0 Maximalladung', type: 'num', min: 50, unit: 'm/s' }, { k: 'sPMax', l: 'Druck Maximalladung', type: 'num', min: 50, unit: 'bar' },
+          { k: 'sBarrel', l: 'Lauflänge der Quelle', type: 'num', min: 20, unit: 'mm' }, { k: 'sCol', l: 'Patronenlänge der Quelle', type: 'num', min: 10, unit: 'mm' }
+        ], foot: 'Mit v0 und Druck der Maximalladung aus deiner Ladetabelle stimmt der Rechner das Pulver genau auf diese Daten ab. Ohne diese Angaben nutzt er die Herstellerdaten im Tool.' }
+      ],
+      tail: '</details>',
+      values: v,
+      onDelete: isNew ? null : () => removeRec(c.id, 'Rechnung gelöscht'),
+      deleteLabel: 'Rechnung löschen',
+      deleteMsg: 'Angelegte Leiter-Ladungen und Chrono-Messungen bleiben erhalten.',
+      mount(root) {
+        const sc = root.querySelector('[data-k="cal"]'), sg = root.querySelector('[data-k="gid"]'), bar = root.querySelector('[data-k="barrel"]'), cap = root.querySelector('[data-k="cap"]');
+        const spw = root.querySelector('[data-k="pw"]');
+        if (spw) { const bt = document.createElement('button'); bt.type = 'button'; bt.className = 'btn sm tint'; bt.style.marginTop = '8px'; bt.textContent = 'Pulverkatalog öffnen'; bt.addEventListener('click', () => pwCatalog({ use: (p) => { if (!Array.from(spw.options).some((o) => o.value === p.id)) { const op = document.createElement('option'); op.value = p.id; op.textContent = ibPwLabel(p); spw.appendChild(op); } spw.value = p.id; spw.dispatchEvent(new Event('change', { bubbles: true })); } })); spw.parentNode.appendChild(bt); }
+        const q = (k) => root.querySelector('[data-k="' + k + '"]');
+        const box = document.createElement('div');
+        box.className = 'ld-box'; box.setAttribute('data-ldbox', '');
+        spw.closest('.fld').appendChild(box);
+        let applied = null;
+        const val = (k, x) => { const el = q(k); el.value = typeof x === 'number' ? fmtIn(x) : x; return el.value; };
+        const drop = () => {
+          if (!applied) return;
+          if (q('cal').value === applied.cal && spw.value === applied.pw && q('gr').value === applied.gr) return;
+          let n = 0;
+          Object.keys(applied.set).forEach((k) => { const el = q(k); if (el.value === applied.set[k]) { el.value = ''; n++; } });
+          applied = null;
+          if (n) toast('Übernommene Ladetabelle entfernt, sie passt nicht mehr');
+        };
+        const redraw = ibLdPicker(box, {
+          cal: () => q('cal').value, pw: () => spw.value,
+          gr: () => { const n = parseNum(q('gr').value, false); return Number.isNaN(n) ? 0 : n || 0; },
+          pick: (x) => {
+            const set = {};
+            val('bmaker', x.maker); q('btyp').value = x.typ; val('gr', x.gr);
+            set.sTxt = val('sTxt', ibLdSrcTxt(x));
+            set.sStart = val('sStart', x.start); set.sVStart = val('sVStart', x.vS); set.sPStart = val('sPStart', '');
+            set.sMax = val('sMax', x.max); set.sVMax = val('sVMax', x.vM); set.sPMax = val('sPMax', x.pM || '');
+            set.sBarrel = val('sBarrel', x.barrel); set.sCol = val('sCol', x.col);
+            if (!q('charge').value) set.charge = val('charge', x.start);
+            if (!q('col').value) set.col = val('col', x.col);
+            applied = { cal: q('cal').value, pw: spw.value, gr: q('gr').value, set };
+            toast('Ladetabelle übernommen');
+          }
+        });
+        ['gr'].forEach((k) => q(k).addEventListener('input', () => { drop(); redraw(); }));
+        ['cal', 'pw'].forEach((k) => q(k).addEventListener('change', () => { drop(); redraw(); }));
+        let auto = !c || !+c.barrel;
+        bar.addEventListener('input', () => { auto = false; });
+        const gunBarrel = () => { const g = G(sg.value); return g && +g.barrel && ibCalFor(g.cal) && ibCalFor(g.cal).key === sc.value ? +g.barrel : 0; };
+        sg.addEventListener('change', () => { const g = G(sg.value); if (g) { const kc = ibCalFor(g.cal); if (kc) sc.value = kc.key; } auto = true; sc.dispatchEvent(new Event('change')); });
+        sc.addEventListener('change', () => { const b = IB_CAL_BY[sc.value]; if (!b) return; cap.placeholder = nd(b.cap, 1); if (auto) bar.value = fmtIn(gunBarrel() || b.barrel); });
+      },
+      onSave(o) {
+        const kc = IB_CAL_BY[o.cal];
+        if (o.sVMax && !o.sMax) { toast('Zur v0 der Maximalladung fehlt die Maximalladung'); return false; }
+        if (o.sStart && o.sMax && o.sStart > o.sMax) { toast('Die Startladung ist größer als die Maximalladung'); return false; }
+        if (o.col > kc.L6 + 3 || o.col < kc.L3) { toast('Die Patronenlänge passt nicht zum Kaliber ' + kc.name + ' (' + nd(kc.L3, 2) + ' bis ' + nd(kc.L6, 2) + ' mm laut C.I.P.)'); return false; }
+        const rec = Object.assign(isNew ? { t: 'ibc' } : clone(c), {
+          cal: o.cal, gid: o.gid, barrel: o.barrel, col: o.col, cap: o.cap, bmaker: o.bmaker, btyp: o.btyp, gr: o.gr, blen: o.blen, mono: o.btyp === 'mono', pw: o.pw, charge: o.charge,
+          src: { txt: o.sTxt, start: o.sStart, vStart: o.sVStart, pStart: o.sPStart, max: o.sMax, vMax: o.sVMax, pMax: o.sPMax, barrel: o.sBarrel, col: o.sCol }, mod: new Date().toISOString()
+        });
+        delete rec.bname;
+        const f = ibFit(rec);
+        if (f && f.err) { info('Abgleich nicht möglich', f.err + ' Der Rechner nutzt bis dahin die Herstellerdaten im Tool.'); rec.fit = null; } else rec.fit = f;
+        rec.own = null; rec.useOwn = false;
+        return save(rec).then((r) => { toast(isNew ? 'Rechnung angelegt' : 'Neu gerechnet'); if (isNew) showCalc(r.id); });
+      }
+    });
+  }
+
+  /* ---------- Diagramme ---------- */
+  function ibCurve(c, lo, hi) {
+    const n = 26, pts = [];
+    for (let i = 0; i < n; i++) {
+      const gr = lo + (hi - lo) * i / (n - 1), r = ibRun(c, gr);
+      if (!r.err) pts.push({ gr, v: r.v0, p: ibBar(r) });
+    }
+    return pts;
+  }
+  function ibChartSVG(c, lo, hi, cur, opts) {
+    opts = opts || {};
+    const k = ibCal(c), s = c.src || {}, pts = ibCurve(c, lo, hi);
+    if (pts.length < 2) return '';
+    const W = 330, H = 200, L = 40, R = 40, T = 12, B = 28;
+    const meas = opts.meas || [];
+    const vs = pts.map((p) => p.v).concat(meas.filter((m) => m.n).map((m) => m.mean));
+    let v0 = Math.min.apply(null, vs), v1 = Math.max.apply(null, vs);
+    const vp = (v1 - v0) * 0.12 || 10; v0 -= vp; v1 += vp;
+    const p1 = Math.max(k.pmax * 1.15, Math.max.apply(null, pts.map((p) => p.p)) * 1.05);
+    const X = (g) => round(L + (g - lo) / (hi - lo) * (W - L - R), 1);
+    const Yv = (v) => round(H - B - (v - v0) / (v1 - v0) * (H - B - T), 1);
+    const Yp = (p) => round(H - B - p / p1 * (H - B - T), 1);
+    let h = '';
+    if (+s.start > 0 && +s.max > 0) h += '<rect class="ib-src" x="' + X(Math.max(lo, +s.start)) + '" y="' + T + '" width="' + Math.max(0, X(Math.min(hi, +s.max)) - X(Math.max(lo, +s.start))) + '" height="' + (H - B - T) + '"/>';
+    if (+s.max > 0 && +s.max < hi) h += '<rect class="ib-over" x="' + X(+s.max) + '" y="' + T + '" width="' + (X(hi) - X(+s.max)) + '" height="' + (H - B - T) + '"/>';
+    [0, 0.5, 1].forEach((q) => { const y = round(T + q * (H - B - T), 1); h += '<line class="grid" x1="' + L + '" x2="' + (W - R) + '" y1="' + y + '" y2="' + y + '"/>'; });
+    [1, 0.5, 0].forEach((q) => { const vv = v0 + q * (v1 - v0), pp = q * p1, y = round(H - B - q * (H - B - T), 1); h += '<text class="ib-tv" x="' + (L - 5) + '" y="' + round(y + 3.5, 1) + '" text-anchor="end">' + n0(vv) + '</text><text class="ib-tp" x="' + (W - R + 5) + '" y="' + round(y + 3.5, 1) + '">' + (pp >= 1000 ? nfx(pp / 1000, 1) + 'k' : n0(pp)) + '</text>'; });
+    h += '<line class="ib-pmax" x1="' + L + '" x2="' + (W - R) + '" y1="' + Yp(k.pmax) + '" y2="' + Yp(k.pmax) + '"/>';
+    h += '<polyline class="ib-lv" points="' + pts.map((p) => X(p.gr) + ',' + Yv(p.v)).join(' ') + '"/><polyline class="ib-lp" points="' + pts.map((p) => X(p.gr) + ',' + Yp(p.p)).join(' ') + '"/>';
+    meas.filter((m) => m.n && m.gr >= lo && m.gr <= hi).forEach((m) => {
+      if (m.sd > 0) h += '<line class="ib-eb" x1="' + X(m.gr) + '" x2="' + X(m.gr) + '" y1="' + Yv(m.mean - m.sd) + '" y2="' + Yv(m.mean + m.sd) + '"/>';
+      h += '<rect class="ib-meas" x="' + (X(m.gr) - 3.5) + '" y="' + (Yv(m.mean) - 3.5) + '" width="7" height="7"/>';
+    });
+    if (cur != null && cur >= lo && cur <= hi) {
+      const r = ibRun(c, cur);
+      if (!r.err) h += '<line class="ib-cur" x1="' + X(cur) + '" x2="' + X(cur) + '" y1="' + T + '" y2="' + (H - B) + '"/><circle class="ib-dv" cx="' + X(cur) + '" cy="' + Yv(r.v0) + '" r="4"/><circle class="ib-dp" cx="' + X(cur) + '" cy="' + Yp(ibBar(r)) + '" r="4"/>';
+    }
+    const dec = hi - lo < 2 ? 1 : 0;
+    [lo, (lo + hi) / 2, hi].forEach((g, i) => { h += '<text x="' + X(g) + '" y="' + (H - 10) + '" text-anchor="' + (i === 0 ? 'start' : i === 2 ? 'end' : 'middle') + '">' + nfx(g, dec + 1) + '</text>'; });
+    return '<svg class="ibchart" viewBox="0 0 ' + W + ' ' + H + '" role="img" aria-label="Geschwindigkeit und Spitzendruck über der Ladung von ' + nfx(lo, 2) + ' bis ' + nfx(hi, 2) + ' grain">' + h + '</svg>' +
+      '<div class="chart-leg"><span><i class="lv"></i>v0 m/s</span><span><i class="lp"></i>Druck bar</span><span><i class="lm"></i>Pmax C.I.P.</span>' + (+s.start > 0 && +s.max > 0 ? '<span><i class="ls"></i>Quelle</span>' : '') + (meas.some((m) => m.n) ? '<span><i class="lq"></i>gemessen</span>' : '') + '</div>';
+  }
+  function ibPtSVG(c, gr) {
+    const r = ibRun(c, gr, null, true), k = ibCal(c);
+    if (r.err || !r.trace || r.trace.length < 4) return '';
+    const tr = r.trace, W = 330, H = 150, L = 40, R = 10, T = 10, B = 26;
+    const t1 = tr[tr.length - 1][0], p1 = Math.max(k.pmax * 1.1, ibBar(r) * 1.05);
+    const X = (t) => round(L + t / t1 * (W - L - R), 1), Y = (p) => round(H - B - p / p1 * (H - B - T), 1);
+    let h = '';
+    [0, 0.5, 1].forEach((q) => { const y = round(T + q * (H - B - T), 1); h += '<line class="grid" x1="' + L + '" x2="' + (W - R) + '" y1="' + y + '" y2="' + y + '"/><text x="' + (L - 5) + '" y="' + round(y + 3.5, 1) + '" text-anchor="end">' + n0((1 - q) * p1) + '</text>'; });
+    h += '<line class="ib-pmax" x1="' + L + '" x2="' + (W - R) + '" y1="' + Y(k.pmax) + '" y2="' + Y(k.pmax) + '"/>';
+    h += '<polyline class="ib-lp" points="' + tr.map((p) => X(p[0]) + ',' + Y(p[3] / 1e5)).join(' ') + '"/>';
+    if (r.tStart) h += '<line class="ib-cur" x1="' + X(r.tStart) + '" x2="' + X(r.tStart) + '" y1="' + T + '" y2="' + (H - B) + '"/>';
+    h += '<text x="' + L + '" y="' + (H - 8) + '">0</text><text x="' + (W - R) + '" y="' + (H - 8) + '" text-anchor="end">' + nfx(t1 * 1000, 2) + ' ms</text>';
+    return '<svg class="ibchart" viewBox="0 0 ' + W + ' ' + H + '" role="img" aria-label="Druckverlauf über der Zeit bis zum Geschossaustritt">' + h + '</svg>';
+  }
+
+  /* ---------- Rechnung anzeigen ---------- */
+  function ibRange(c) {
+    const s = c.src || {}, ch = +c.charge || 1;
+    let lo = +s.start > 0 ? +s.start * 0.9 : ch * 0.8, hi = +s.max > 0 ? +s.max * 1.08 : ch * 1.15;
+    if (ch < lo) lo = ch * 0.95;
+    if (ch > hi) hi = ch * 1.05;
+    return { lo, hi, step: ibCal(c).pistol ? 0.05 : 0.1 };
+  }
+  function ibResHTML(c, gr) {
+    const k = ibCal(c), r = ibRun(c, gr), pw = ibPw(c), cf = ibCoef(c), s = c.src || {};
+    if (r.err) return '<div class="card c-sec" style="font-size:15px">' + (r.err === 'voll' ? 'Diese Ladung passt rechnerisch nicht in die Hülse. Hülsenvolumen, Patronen- und Geschosslänge prüfen.' : r.err === 'stuck' ? 'Rechnerisch verlässt das Geschoss den Lauf nicht. Die Ladung ist viel zu klein.' : 'Mit diesen Angaben lässt sich nicht rechnen.') + '</div>';
+    const pb = ibBar(r), pc = pb / k.pmax, err = IB_ERR[cf.how === 'own' ? 'v' : cf.how] || IB_ERR.none;
+    const fill = (gr * IB.GR) / (pw ? pw.bulk : 900) / r.V0 * 100;
+    const E0 = 0.5 * (+c.gr * IB.GR) * r.v0 * r.v0;
+    const lvl = pc > 1 ? 'bad' : pc > 0.95 ? 'warn' : 'ok';
+    let h = '<div class="tiles t2"><div class="tile"><b>' + n0(r.v0) + ' <small>m/s</small></b><span>v0 · ' + n0(r.v0 / 0.3048) + ' fps</span></div><div class="tile ' + (lvl === 'ok' ? '' : lvl) + '"><b>' + n0(pb) + ' <small>bar</small></b><span>Spitzendruck · ' + n0(pc * 100) + ' % von ' + n0(k.pmax) + '</span></div></div>' +
+      '<div class="tiles" style="margin-top:10px"><div class="tile"><b>' + n0(fill) + ' %</b><span>Füllgrad' + (pw && pw.known ? '' : '*') + '</span></div><div class="tile"><b>' + n0(Math.min(1, r.psiEnd) * 100) + ' %</b><span>Abbrand</span></div><div class="tile"><b>' + n0(E0) + ' J</b><span>Energie E0</span></div></div>' +
+      '<div class="tiles" style="margin-top:10px"><div class="tile"><b>' + n0(r.pmuz / 1e5) + '</b><span>Mündungsdruck bar</span></div><div class="tile"><b>' + nfx(r.tb * 1000, 2) + '</b><span>Laufzeit ms</span></div><div class="tile"><b>' + (k.pistol ? nfx(+c.gr * r.v0 / 0.3048 / 1000, 1) : nfx(r.seat * 1000, 1)) + '</b><span>' + (k.pistol ? 'Power Factor' : 'Setztiefe mm') + '</span></div></div>';
+    h += '<p class="ib-band">' + (cf.how === 'none' || cf.how === 'pw' ? 'Ohne Abgleich ist der Druck sehr unsicher: Abweichungen von ±' + err.p + ' % und mehr sind möglich.' : 'Spanne der Rechnung: v0 etwa ±' + err.v + ' %, Druck etwa ±' + err.p + ' % (' + n0(pb * (1 - err.p / 100)) + ' bis ' + n0(pb * (1 + err.p / 100)) + ' bar)') + '</p>';
+    const w = [];
+    if (+s.max > 0 && gr > +s.max + 1e-6) w.push(['bad', 'Über der Maximalladung der Quelle (' + nd(s.max, 2) + ' gr). Nur Rechnung, nicht laden.']);
+    if (pc > 1) w.push(['bad', 'Rechnerisch über dem C.I.P.-Höchstdruck von ' + n0(k.pmax) + ' bar.']);
+    else if (pc > 0.95) w.push(['warn', 'Rechnerisch nahe am C.I.P.-Höchstdruck. Bei der Spanne der Rechnung kann der echte Druck darüber liegen.']);
+    if (+s.col > 0 && Math.abs(+c.col - +s.col) >= 0.2) {
+      const rs = ibRun(c, gr, { col: +s.col });
+      if (!rs.err) w.push(['warn', 'Deine Patronenlänge ' + nd(c.col, 2) + ' mm ist ' + nd(Math.abs(c.col - s.col), 2) + ' mm ' + (+c.col < +s.col ? 'kürzer' : 'länger') + ' als in der Quelle (' + nd(s.col, 2) + ' mm). Rechnerisch ' + (pb >= ibBar(rs) ? '+' : '−') + n0(Math.abs(pb - ibBar(rs))) + ' bar Druck.']);
+    }
+    if (+c.col > k.L6 + 0.05) w.push(['warn', 'Länger als die C.I.P.-Patronenlänge ' + nd(k.L6, 2) + ' mm. Passung in Magazin und Patronenlager prüfen.']);
+    if (fill > 105) w.push(['warn', 'Stark komprimierte Ladung (' + n0(fill) + ' %). Das Geschoss lässt sich eventuell nicht setzen.']);
+    if (r.psiEnd < 0.85) w.push(['', 'Nur ' + n0(r.psiEnd * 100) + ' % des Pulvers verbrennen im Lauf. Ein schnelleres Pulver passt eventuell besser.']);
+    if (w.length) h += '<div class="ib-warn">' + w.map((x) => '<div class="' + x[0] + '">' + I.warn + '<span>' + esc(x[1]) + '</span></div>').join('') + '</div>';
+    return h;
+  }
+  function ibSensHTML(c, gr) {
+    const base = ibRun(c, gr), k = ibCal(c), s = c.src || {}, st = ibRange(c).step;
+    if (base.err) return '';
+    const rows = [['Ladung +' + nd(st, 2) + ' gr', ibRun(c, gr + st)], ['L6 −0,5 mm', ibRun(c, gr, { col: +c.col - 0.5 })], ['L6 +0,5 mm', ibRun(c, gr, { col: +c.col + 0.5 })],
+      ['Hülse −1 gr H₂O', ibRun(c, gr, { cap: (+c.cap || k.cap) - 1 })]];
+    if (+s.barrel > 0 && Math.abs(+s.barrel - (+c.barrel || k.barrel)) > 5) rows.push(['Lauf ' + n0(s.barrel) + ' mm', ibRun(c, gr, { barrel: +s.barrel })]);
+    const sg = (x, d) => (x >= 0 ? '+' : '−') + nfx(Math.abs(x), d);
+    return '<div class="group ib-sens">' + rows.filter((x) => !x[1].err).map((x) => '<div class="kv"><span>' + esc(x[0]) + '</span><b>' + sg(x[1].v0 - base.v0, 0) + ' m/s · ' + sg(ibBar(x[1]) - ibBar(base), 0) + ' bar</b></div>').join('') + '</div>';
+  }
+  function ibSrcHTML(c) {
+    const s = c.src || {}, f = c.fit, cf = ibCoef(c);
+    const kv = [];
+    if (s.txt) kv.push(['Quelle', s.txt]);
+    if (+s.max > 0) kv.push(['Maximalladung', nd(s.max, 2) + ' gr' + (+s.vMax ? ' · ' + n0(s.vMax) + ' m/s' : '') + (+s.pMax ? ' · ' + n0(s.pMax) + ' bar' : '')]);
+    if (+s.start > 0) kv.push(['Startladung', nd(s.start, 2) + ' gr' + (+s.vStart ? ' · ' + n0(s.vStart) + ' m/s' : '') + (+s.pStart ? ' · ' + n0(s.pStart) + ' bar' : '')]);
+    if (+s.barrel || +s.col) kv.push(['Testlauf · Länge', [+s.barrel ? n0(s.barrel) + ' mm' : '', +s.col ? nd(s.col, 2) + ' mm' : ''].filter(Boolean).join(' · ')]);
+    if (f && f.Ba && +s.start > 0 && f.vS) kv.push(['Rechnung Start', n0(f.vS) + ' m/s' + (+s.vStart ? ' (' + ibPct(f.vS, s.vStart) + ')' : '') + ' · ' + n0(f.pS) + ' bar' + (+s.pStart ? ' (' + ibPct(f.pS, s.pStart) + ')' : '')]);
+    const how = cf.how === 'vp' ? 'Abgleich auf v0 und Druck der Maximalladung.' : cf.how === 'v' ? 'Abgleich auf die v0 der Maximalladung. Ohne Druckangabe bleibt der Druckverlauf geschätzt.' : cf.how === 'own' ? 'Abgleich auf deine Chrono-Messungen der Leiter mit dieser Waffe.' : cf.how === 'ref' ? 'Abgleich auf ' + plural(cf.n, 'druckgemessene Herstellerladung', 'druckgemessene Herstellerladungen') + ' mit diesem Pulver in diesem Kaliber (' + IB_REF_SRC + '). Das Hülsenvolumen ist ' + (+c.cap ? 'gemessen.' : 'ein Richtwert, gemessen wird es genauer.') : cf.how === 'pw' ? 'Pulverkennwerte aus Herstellerdaten in anderen Kalibern. Für dieses Kaliber gibt es keine Herstellerladung im Tool.' : 'Für dieses Pulver gibt es keine Herstellerdaten im Tool. Die Pulverwerte sind aus der Abbrandreihenfolge geschätzt. Mit v0 und Druck aus deiner Ladetabelle (Genauer rechnen) wird die Rechnung belastbar.';
+    return (kv.length ? '<div class="group">' + kv.map((x) => '<div class="kv"><span>' + esc(x[0]) + '</span><b>' + esc(x[1]) + '</b></div>').join('') + '</div>' : '') + note(how);
+  }
+  function ibRefHTML(c) {
+    const rs = IB_REF.filter((r) => r[0] === c.cal && r[1] === c.pw).sort((a, b) => Math.abs(a[2] - c.gr) - Math.abs(b[2] - c.gr)).slice(0, 4);
+    if (!rs.length) return '';
+    return secF('Herstellerdaten im Tool') + '<div class="group">' + rs.map((r) => '<div class="row"><div class="main"><div class="t">' + esc(nd(r[2], 0) + ' gr ' + r[3]) + '</div><div class="s">' + esc('Start ' + nd(r[5], 1) + ' gr · ' + n0(r[6]) + ' m/s · ' + n0(r[7]) + ' bar') + '<br>' + esc('Max ' + nd(r[8], 1) + ' gr · ' + n0(r[9]) + ' m/s · ' + n0(r[10]) + ' bar') + '</div></div><div class="end"><div class="vs">L6 ' + nfx(r[12], 1) + ' mm<br>Lauf ' + n0(r[11]) + ' mm</div></div></div>').join('') + '</div>' +
+      note(IB_REF_SRC + ', Druck nach C.I.P. gemessen. Diese Werte gelten nur für genau diese Geschosse, Hülsen und Patronenlängen. Zum Laden immer die Ladetabelle für dein Geschoss nehmen.');
+  }
+  const ibPct = (a, b) => (a >= b ? '+' : '−') + nfx(Math.abs(a / b - 1) * 100, 0) + ' %';
+  function ibLadderHTML(c) {
+    const lad = c.ladder, s = c.src || {};
+    if (!lad || !Array.isArray(lad.lids) || !lad.lids.length) {
+      return '<div class="card c-sec" style="font-size:15px">Die Leiter teilt den Bereich von Start- bis Maximalladung deiner Ladetabelle in gleiche Stufen und legt jede Stufe als Test-Ladung im Ladebuch an. Zu jeder Stufe trägst du danach die Chrono-Messung ein.</div><div class="btns"><button type="button" class="btn" data-act="ibLadder:' + esc(c.id) + '">' + I.plus + ' Ladeleiter erstellen</button></div>';
+    }
+    const pts = ibOwnPts(c), k = ibCal(c);
+    const meas = pts.filter((p) => p.n);
+    let jumps = new Set();
+    for (let i = 1; i < meas.length; i++) {
+      const a = meas[i - 1], b = meas[i];
+      if (b.gr <= a.gr) continue;
+      const ra = ibRun(c, a.gr), rb = ibRun(c, b.gr);
+      if (ra.err || rb.err) continue;
+      const ms = (b.mean - a.mean) / (b.gr - a.gr), mod = (rb.v0 - ra.v0) / (b.gr - a.gr);
+      if (mod > 0 && ms > 1.6 * mod && b.mean - a.mean > 2 * Math.max(a.sd || 0, b.sd || 0, 2)) jumps.add(b.lid);
+    }
+    let h = '<div class="group">' + pts.map((p) => {
+      const l = G(p.lid), r = ibRun(c, p.gr);
+      const sub = r.err ? '' : 'Rechnung ' + n0(r.v0) + ' m/s · ' + n0(ibBar(r)) + ' bar';
+      const end = p.n ? '<div class="end"><div class="v">' + n0(p.mean) + '</div><div class="vs">' + (p.n > 1 ? 'SD ' + nfx(p.sd, 1) + ' · ' : '') + p.n + ' Sch.</div></div>' : '<div class="end"><div class="vs">ohne Messung</div></div>';
+      return '<button type="button" class="row" data-act="' + (l ? 'showLoad:' + esc(p.lid) : 'noop') + '"><div class="dbox"><b>' + (p.i + 1) + '</b><span>Stufe</span></div><div class="main"><div class="t tf"><span>' + nd(p.gr, 2) + ' gr</span>' + (jumps.has(p.lid) ? '<span class="chip warn">Sprung</span>' : '') + '</div><div class="s">' + esc(sub + (p.n && !r.err ? ' · gemessen ' + ibPct(p.mean, r.v0) : '')) + '</div></div>' + end + I.chev + '</button>';
+    }).join('') + '</div>';
+    if (jumps.size) h += '<div class="ib-warn"><div class="warn">' + I.warn + '<span>Auffälliger Geschwindigkeitssprung zur Stufe davor, stärker als die Rechnung erwartet. Hülsen, Zündhütchen und Auswurf auf Druckzeichen prüfen, bevor du weiter steigerst.</span></div></div>';
+    return h;
+  }
+  /* Eigene Chrono-Messungen: Leiterstufen und passende einzelne Ladungen. */
+  function ibOwnHTML(c) {
+    const all = ibOwnPtsAll(c).filter((p) => p.n), singles = all.filter((p) => p.single);
+    const ok = all.length >= 2 || (all.length === 1 && all[0].n >= 5);
+    let h = '';
+    if (singles.length) h += '<div class="group">' + singles.map((p) => { const l = G(p.lid), r = ibRun(c, p.gr); return '<button type="button" class="row" data-act="showLoad:' + esc(p.lid) + '"><div class="main"><div class="t">' + esc(nd(p.gr, 2) + ' gr · ' + (l.status || 'Test')) + '</div><div class="s">' + esc(r.err ? '' : 'Rechnung ' + n0(r.v0) + ' m/s · gemessen ' + ibPct(p.mean, r.v0)) + '</div></div><div class="end"><div class="v">' + n0(p.mean) + '</div><div class="vs">' + (p.n > 1 ? 'SD ' + nfx(p.sd, 1) + ' · ' : '') + p.n + ' Sch.</div></div>' + I.chev + '</button>'; }).join('') + '</div>';
+    if (ok) {
+      h += '<div class="btns"><button type="button" class="btn tint" data-act="ibOwn:' + esc(c.id) + '">' + I.tune + ' Mit meinen Messungen abgleichen</button></div>';
+      if (c.own && c.own.Ba) h += '<div class="group" style="margin-top:10px"><div class="kv"><span>Eigener Abgleich</span><b>' + plural(c.own.n, 'Messpunkt', 'Messpunkte') + ' · Rest ±' + nfx(c.own.rms, 1) + ' m/s</b></div><button type="button" class="row" data-act="ibUseOwn:' + esc(c.id) + '"><div class="main"><div class="t">' + (c.useOwn ? 'Rechnung nutzt deine Messungen' : 'Rechnung nutzt die Herstellerdaten') + '</div><div class="s">Antippen zum Umschalten</div></div>' + I.swap + '</button></div>';
+    }
+    if (!ok) h += note('Ladungen mit gleichem Kaliber, Pulver, Geschossgewicht und Patronenlänge zählen hier mit, sobald du eine Chrono-Messung einträgst. Ab zwei Ladungen (oder einer Reihe mit mindestens 5 Schuss) passt die App die Rechnung an deine Waffe und dein Pulverlos an. Der Chrono misst nur v0: der Druck bleibt eine Rechnung.');
+    else h += note('Der Abgleich passt nur die Lebhaftigkeit des Pulvers an. Der Chrono misst v0, nicht den Druck: der angezeigte Druck bleibt eine Rechnung.');
+    return h;
+  }
+  function showCalc(id) {
+    let cur = null;
+    openSheet({
+      title: 'Ladungsrechner', live: true,
+      right: { label: 'Bearbeiten', fn: () => { const c = G(id); if (c) calcForm(c); } },
+      render: (e) => {
+        const c = G(id);
+        if (!c) { gone(e); return ''; }
+        const k = ibCal(c), pw = ibPw(c), g = G(c.gid), cf = ibCoef(c), rg = ibRange(c), s = c.src || {};
+        if (cur == null || cur < rg.lo || cur > rg.hi) cur = +c.charge || (rg.lo + rg.hi) / 2;
+        let h = '<div class="sheet-title"><h3>' + esc(k.name + ' · ' + nd(c.gr, 1) + ' gr' + (ibBName(c) ? ' ' + ibBName(c) : '')) + '</h3><p>' + esc([pw ? ibPwLabel(pw) : 'Pulver fehlt', g ? g.name : '', n0(+c.barrel || k.barrel) + ' mm Lauf', nd(c.col, 2) + ' mm'].filter(Boolean).join(' · ')) + '</p>' +
+          '<p>' + (cf.how === 'none' || cf.how === 'pw' ? '<span class="chip warn">Schätzung ohne Herstellerdaten</span>' : cf.how === 'own' ? '<span class="chip ok">' + I.check + 'an deinen Messungen abgeglichen</span>' : cf.how === 'ref' ? '<span class="chip ok">' + I.check + 'an Herstellerdaten im Tool abgeglichen</span>' : '<span class="chip ok">' + I.check + 'an deiner Ladetabelle abgeglichen</span>') + '</p></div>';
+        h += '<div class="card ib-ctl"><div class="ib-ch"><button type="button" class="xbtn" data-ibstep="-1" aria-label="Weniger Pulver">' + I.minus + '</button><div><b data-ibv>' + nfx(cur, 2) + '</b><span>gr · ' + nfx(cur * GR_TO_G, 3) + ' g</span></div><button type="button" class="xbtn" data-ibstep="1" aria-label="Mehr Pulver">' + I.plus + '</button></div>' +
+          '<input type="range" class="ib-rng" data-ibr min="' + rg.lo.toFixed(3) + '" max="' + rg.hi.toFixed(3) + '" step="' + rg.step + '" value="' + cur.toFixed(3) + '" aria-label="Ladung in grain">' +
+          (+s.start > 0 && +s.max > 0 ? '<p class="c-sec" style="font-size:13px;margin:6px 2px 0">Quelle: ' + nd(s.start, 2) + ' bis ' + nd(s.max, 2) + ' gr</p>' : '') + '</div>';
+        h += '<div data-ibres style="margin-top:12px">' + ibResHTML(c, cur) + '</div>';
+        h += sec('Ladung und Druck') + '<div class="card" data-ibchart>' + ibChartSVG(c, rg.lo, rg.hi, cur, { meas: ibOwnPtsAll(c) }) + '</div>';
+        h += secF('Was ändert sich?') + '<div data-ibsens>' + ibSensHTML(c, cur) + '</div>' + note('Gegenüber der Rechnung oben: eine Stufe mehr Pulver, Geschoss 0,5 mm tiefer oder weniger tief gesetzt, Hülse mit 1 grain weniger Wasservolumen.');
+        h += secF('Druckverlauf') + '<div class="card" data-ibpt>' + ibPtSVG(c, cur) + '</div>' + note('Druck am Stoßboden über der Zeit. Die senkrechte Linie markiert den Bewegungsbeginn des Geschosses.');
+        h += secF('Abgleich') + ibSrcHTML(c) + ibRefHTML(c);
+        h += sec('Ladeleiter') + ibLadderHTML(c);
+        h += sec('Eigene Messungen') + ibOwnHTML(c);
+        h += secF('So rechnet das Tool') + note('Pulverlos, Hülsen, Zündhütchen, Temperatur und deine Waffe verändern den echten Druck. Geladen wird nach der Ladetabelle des Herstellers: mit der Startladung beginnen, in kleinen Stufen steigern, auf Druckzeichen achten und die Maximalladung nie überschreiten.');
+        h += note('Thermodynamisches Innenballistik-Modell nach Art der NATO STANAG 4367: Noble-Abel-Gasgleichung, Energiebilanz nach Résal, Lagrange-Druckgefälle, Abbrand nach Charbonnier mit Formfunktion, Einpressdruck, Reibung und Wärmeverlust. Pmax und Patronenlängen nach C.I.P. * Schüttdichte als Richtwert, wenn vom Hersteller nicht angegeben.');
+        return h;
+      },
+      mount: (root) => {
+        let tmr = null;
+        const upd = (persist) => {
+          const c = G(id);
+          if (!c) return;
+          const rg = ibRange(c);
+          const vb = root.querySelector('[data-ibv]');
+          if (vb) { vb.textContent = nfx(cur, 2); vb.nextElementSibling.textContent = 'gr · ' + nfx(cur * GR_TO_G, 3) + ' g'; }
+          const set = (sel, html) => { const el = root.querySelector(sel); if (el) el.innerHTML = html; };
+          set('[data-ibres]', ibResHTML(c, cur));
+          set('[data-ibchart]', ibChartSVG(c, rg.lo, rg.hi, cur, { meas: ibOwnPtsAll(c) }));
+          clearTimeout(tmr);
+          tmr = setTimeout(() => {
+            const c2 = G(id);
+            if (!c2) return;
+            set('[data-ibsens]', ibSensHTML(c2, cur));
+            set('[data-ibpt]', ibPtSVG(c2, cur));
+            if (persist && Math.abs((+c2.charge || 0) - cur) > 1e-6) { const rec = clone(c2); rec.charge = Math.round(cur * 1000) / 1000; save(rec); }
+          }, persist ? 250 : 120);
+        };
+        root.addEventListener('input', (ev) => { if (ev.target.matches('[data-ibr]')) { cur = +ev.target.value; upd(false); } });
+        root.addEventListener('change', (ev) => { if (ev.target.matches('[data-ibr]')) { cur = +ev.target.value; upd(true); } });
+        root.addEventListener('click', (ev) => {
+          const b = ev.target.closest('[data-ibstep]');
+          if (!b) return;
+          const c = G(id);
+          if (!c) return;
+          const rg = ibRange(c);
+          cur = Math.min(rg.hi, Math.max(rg.lo, Math.round((cur + rg.step * +b.dataset.ibstep) / rg.step) * rg.step));
+          const r = root.querySelector('[data-ibr]');
+          if (r) r.value = cur.toFixed(3);
+          upd(true);
+        });
+      }
+    });
+  }
+
+  /* ---------- Ladeleiter ---------- */
+  function ibLadderForm(id) {
+    const c = G(id);
+    if (!c) return;
+    const s = c.src || {}, k = ibCal(c), pw = ibPw(c);
+    const prev = (o) => {
+      const n = Math.max(2, Math.min(15, +o.n || 0)), a = +o.start, b = +o.max;
+      if (!(a > 0 && b > a)) return [];
+      const st = (b - a) / (n - 1);
+      return Array.from({ length: n }, (_, i) => Math.round((a + st * i) * 100) / 100);
+    };
+    openForm({
+      title: 'Ladeleiter',
+      saveLabel: 'Anlegen',
+      intro: '<div class="sheet-title"><h3>' + esc(k.name + ' · ' + nd(c.gr, 1) + ' gr ' + ibBName(c)) + '</h3><p>' + esc((pw ? ibPwLabel(pw) : '') + ' · Patronenlänge ' + nd(c.col, 2) + ' mm') + '</p></div>',
+      sections: [
+        { h: 'Aus deiner Ladetabelle', fields: [{ k: 'txt', l: 'Quelle', req: 1, ph: 'Hersteller, Ausgabe, Seite' }, { k: 'start', l: 'Startladung', type: 'num', req: 1, min: 0.1, unit: 'gr' }, { k: 'max', l: 'Maximalladung', type: 'num', req: 1, min: 0.1, unit: 'gr' }], foot: 'Die Leiter reicht von der Start- bis zur Maximalladung, nie darüber.' },
+        { h: 'Leiter', fields: [{ k: 'n', l: 'Anzahl Stufen', type: 'int', req: 1, min: 2 }, { k: 'per', l: 'Patronen je Stufe', type: 'int', min: 1, unit: 'Stk' }], foot: 'Jede Stufe wird als Test-Ladung mit Quelle im Ladebuch angelegt.' }
+      ],
+      tail: '<div class="fgroup-h">Vorschau</div><div class="group" data-ibprev></div>',
+      values: { txt: s.txt, start: s.start, max: s.max, n: +s.start > 0 && +s.max > +s.start ? Math.max(3, Math.min(8, Math.round((+s.max - +s.start) / (k.pistol ? 0.1 : 0.5)) + 1)) : 5, per: k.pistol ? 10 : 5 },
+      mount(root) {
+        const draw = () => {
+          const o = collectFields(root, []).out, list = prev(o), el = root.querySelector('[data-ibprev]');
+          if (!el) return;
+          el.innerHTML = list.length ? list.map((gr, i) => { const r = ibRun(c, gr); return '<div class="kv"><span>' + (i + 1) + '. ' + nd(gr, 2) + ' gr</span><b>' + (r.err ? '–' : n0(r.v0) + ' m/s · ' + n0(ibBar(r)) + ' bar') + '</b></div>'; }).join('') : '<div class="kv"><span>Start- und Maximalladung eintragen</span><b>–</b></div>';
+        };
+        root.addEventListener('input', () => setTimeout(draw, 0));
+        draw();
+      },
+      onSave(o) {
+        if (!(o.max > o.start)) { toast('Die Maximalladung muss größer als die Startladung sein'); return false; }
+        if (o.max > o.start * 1.6) { toast('Start- und Maximalladung liegen ungewöhnlich weit auseinander. Bitte die Ladetabelle prüfen'); return false; }
+        const list = prev(o);
+        if (list.length < 2) { toast('Bitte einen gültigen Bereich angeben'); return false; }
+        const recs = list.map((gr, i) => {
+          const r = ibRun(c, gr);
+          return { t: 'load', id: nid(), cal: k.name, bullet: ibBName(c) || nd(c.gr, 1) + ' gr', gr: +c.gr, powder: pw ? ibPwLabel(pw) : '', charge: gr, oal: +c.col, src: o.txt + ' · Leiter Stufe ' + (i + 1) + '/' + list.length, status: 'Test', batches: [], ibc: c.id, step: i,
+            notes: 'Ladeleiter ' + (i + 1) + '/' + list.length + (o.per ? ', ' + o.per + ' Patronen' : '') + '. Rechnung: ' + (r.err ? '–' : n0(r.v0) + ' m/s, ' + n0(ibBar(r)) + ' bar') + ' (Modell, keine Ladeangabe).' };
+        });
+        const rec = clone(c);
+        rec.src = Object.assign({}, rec.src || {}, { txt: o.txt, start: o.start, max: o.max });
+        rec.ladder = { lids: recs.map((x) => x.id), at: today(), per: o.per || null };
+        return save.apply(null, recs.concat([rec])).then(() => toast(plural(list.length, 'Stufe', 'Stufen') + ' im Ladebuch angelegt'));
+      }
+    });
+  }
+  function ibOwnFit(id) {
+    const c = G(id);
+    if (!c) return;
+    toast('Rechne …');
+    setTimeout(() => {
+      const f = ibFitOwn(c);
+      if (!f) { info('Zu wenig Messungen', 'Für den Abgleich braucht es mindestens zwei Ladungen mit Chrono-Messung oder eine Reihe mit mindestens 5 Schuss.'); return; }
+      const rec = clone(c);
+      rec.own = f; rec.useOwn = true; rec.u = nid();
+      save(rec).then(() => toast('An deinen Messungen abgeglichen'));
+    }, 30);
+  }
+  function ibToggleOwn(id) {
+    const c = G(id);
+    if (!c || !c.own) return;
+    const rec = clone(c);
+    rec.useOwn = !c.useOwn; rec.u = nid();
+    save(rec);
+  }
+
+  /* ================= Pulverkatalog ================= */
+  /* Daten: src/22p-ibpw.js (erzeugt von data/build_powders.py). Alles hier ist nur Anzeige, Rechnen macht 72-ibcalc.js. */
+  const PW_ASOF = 'Dezember 2026';
+  const PW_ORDER = ['Reload Swiss', 'Vihtavuori', 'Hodgdon', 'IMR', 'Winchester', 'Accurate', 'Ramshot', 'Alliant', 'Norma', 'Lovex', 'Vectan', 'RWS', 'Somchem'];
+  const PW_BRAND_NOTE = {
+    'Reload Swiss': 'Nitrochemie Wimmis, Schweiz', Vihtavuori: 'Vihtavuori, Finnland', Hodgdon: 'Hodgdon Powder Company, USA', IMR: 'IMR Powder, USA (Hodgdon)', Winchester: 'Winchester Pulver, USA (Hodgdon)',
+    Accurate: 'Accurate, USA (Western Powders)', Ramshot: 'Ramshot, USA (Western Powders)', Alliant: 'Alliant Powder, USA', Norma: 'Norma, Schweden', Lovex: 'Lovex, Explosia, Tschechien', Vectan: 'Vectan, Eurenco, Frankreich',
+    RWS: 'RWS Rottweil, Deutschland', Somchem: 'Somchem, Rheinmetall Denel, Südafrika'
+  };
+  const pwName = (p) => (p.brand === 'IMR' || (p.brand === 'Reload Swiss' && /^RS/.test(p.name)) ? p.name : p.brand + ' ' + p.name);
+  /* Abbrandbereich nur aus dem Rang abgeleitet (Skala 1 schnell bis 268 langsam), keine Herstellerangabe. */
+  function pwBand(p) {
+    const r = p.rank;
+    return p.shot ? 'Flintenpulver' : r < 30 ? 'sehr schnell' : r < 75 ? 'schnell' : r < 112 ? 'mittelschnell' : r < 150 ? 'mittel' : r < 200 ? 'mittellangsam' : r < 235 ? 'langsam' : 'sehr langsam';
+  }
+  /* Vihtavuori fertigt laut Hersteller alle Wiederladepulver als einfach gelochte Röhrchen; der Typ im Rechner bleibt davon unberührt. */
+  const pwTypeL = (p) => (p.brand === 'Vihtavuori' ? 'Röhrchen, einfach gelocht' : (IB_PW_TYPE[p.typ] || IB_PW_TYPE.E)[0]);
+  const pwBulkNote = (p) => (p.bulk ? nd(p.bulk, 0) + ' g/l' : '');
+  /* Die drei Pulver mit dem nächsten Abbrandrang je Seite, nur von anderen Herstellern. Kein Ersatz für Ladedaten. */
+  function pwNeighbors(p) {
+    const all = IB_PW.filter((x) => x.brand !== p.brand && !x.shot === !p.shot).sort((a, b) => a.rank - b.rank);
+    const lo = all.filter((x) => x.rank <= p.rank).slice(-3), hi = all.filter((x) => x.rank > p.rank).slice(0, 3);
+    return lo.concat(hi);
+  }
+  function pwFilter(st, skip) {
+    const q = ibNorm(st.q);
+    return IB_PW.filter((p) => {
+      if (skip !== 'b' && st.b && p.brand !== st.b) return false;
+      if (st.s === 'F' ? !p.shot : st.s === 'S' ? p.rank >= 112 || p.shot : st.s === 'L' ? p.rank < 112 || p.shot : false) return false;
+      if (q && ibNorm(p.brand + p.name + pwName(p) + pwTypeL(p)).indexOf(q) < 0) return false;
+      return true;
+    }).sort((a, b) => a.rank - b.rank);
+  }
+  function pwRefCount(p) { return IB_REF.filter((r) => r[1] === p.id).length; }
+  function pwHTML(p, ctx) {
+    const n = pwRefCount(p), cf = p.brand === 'Reload Swiss' && n;
+    let h = '<div class="sheet-title"><h3>' + esc(pwName(p)) + '</h3><p>' + esc([p.brand, pwTypeL(p), pwBand(p)].join(' · ')) + '</p></div>';
+    const tile = (txt, lab) => '<div class="tile"><b' + (txt.length > 6 ? ' class="sm"' : '') + '>' + esc(txt) + '</b><span>' + lab + '</span></div>';
+    h += '<div class="tiles t2">' + tile(p.r26 ? p.r26 + ' / 177' : (p.est ? '≈ ' : '') + nd(p.rank, 0) + (p.est ? '' : ' / 268'), p.r26 ? 'Platz in der Abbrandtabelle (1 schnell)' : p.est ? 'Abbrandrang, geschätzt' : 'Abbrandrang (1 schnell)') + tile(pwBulkNote(p) || 'k. A.', p.bkKnown ? 'Schüttdichte (Datenblatt)' : 'Schüttdichte (Richtwert)') + '</div>';
+    if (ctx && ctx.use) h += '<div class="btns one"><button type="button" class="btn" data-pwuse>' + I.check + ' Übernehmen</button></div>';
+    else h += '<div class="btns one"><button type="button" class="btn" data-pwcalc>' + I.gauge + ' Im Rechner verwenden</button></div>';
+    const kv = (l, v) => '<div class="kv"><span>' + l + '</span><b>' + esc(v) + '</b></div>';
+    h += sec('Daten') + '<div class="group">' + [
+      kv('Hersteller', PW_BRAND_NOTE[p.brand] || p.brand), kv('Bauart', pwTypeL(p)), kv('Abbrand', pwBand(p)),
+      kv('Explosionswärme', (p.known ? nd(p.q / 1000, 2) + ' MJ/kg (Datenblatt)' : '≈ ' + nd(p.q / 1000, 2) + ' MJ/kg (Richtwert der Bauart)')),
+      kv('Ladedaten im Tool', ibLdCount(p.id) ? ibLdCount(p.id) + ' Geschosse' : 'keine'),
+      kv('Rechner', cf ? 'druckgemessene Herstellerdaten' : ibLdCount(p.id) ? 'Abgleich über die Ladedaten (v0)' : 'Schätzung ohne Herstellerdaten')
+    ].join('') + '</div>';
+    const hints = [];
+    if (p.shot) hints.push('Flintenpulver. Für Patronen mit Geschoss gibt es dafür meist keine Ladedaten, der Rechner bietet es deshalb nicht an.');
+    if (p.old) hints.push('Steht nicht (mehr) in der aktuellen Abbrandtabelle des Herstellers oder läuft aus. Vorhandene Dosen sind weiter nutzbar, Ladedaten bitte aus der passenden Ausgabe nehmen.');
+    if (p.est) hints.push('Der Abbrandrang ist geschätzt, aus der herstellerübergreifenden Abbrandtabelle von Reload Swiss und Vihtavuori und den Angaben des Herstellers. Er steht nicht in der Hodgdon-Tabelle 2026.');
+    else if (p.interp) hints.push('Der Rang folgt der Reihenfolge der Hodgdon-Abbrandtabelle 2026 und wurde auf die Skala des Rechners umgelegt.');
+    else hints.push('Der Rang stammt aus der Burn-Rate-Chart 2025 (loaddata.com, 268 Plätze).');
+    h += ibLdPwHTML(p);
+    if (hints.length) h += sec('Hinweise') + '<div class="card" style="font-size:15px">' + hints.map((x, i) => '<p style="margin:0' + (i < hints.length - 1 ? ' 0 8px' : '') + '">' + esc(x) + '</p>').join('') + '</div>';
+    h += sec('Ähnlicher Abbrand') + '<div class="group">' + pwNeighbors(p).map((x) => '<button type="button" class="row" data-pwn="' + esc(x.id) + '"><div class="main"><div class="t">' + esc(pwName(x)) + '</div><div class="s">' + esc(pwTypeL(x) + ' · ' + pwBand(x)) + '</div></div>' + I.chev + '</button>').join('') + '</div>';
+    h += note('Nur zum Einordnen. Der Abbrand zweier Pulver ist nie gleich, Ladedaten dürfen nie von einem Pulver auf ein anderes übertragen werden. Geladen wird nach den Daten des Pulverherstellers für genau dieses Pulver.');
+    return h;
+  }
+  function pwSheet(p, ctx) {
+    if (!p) return;
+    ctx = ctx || {};
+    openSheet({
+      title: 'Pulver', small: false,
+      render: () => pwHTML(p, ctx),
+      mount: (root, e) => {
+        root.addEventListener('click', (ev) => {
+          if (ev.target.closest('[data-pwuse]')) { closeSheet(e); if (ctx.parent) closeSheet(ctx.parent); ctx.use(p); return; }
+          if (ev.target.closest('[data-pwcalc]')) { closeSheet(e); if (ctx.parent) closeSheet(ctx.parent); calcForm(null, { pw: p.id }); return; }
+          const nb = ev.target.closest('[data-pwn]');
+          if (nb) pwSheet(IB_PW_BY[nb.dataset.pwn], ctx);
+        });
+      }
+    });
+  }
+  /* o.use(p) übernimmt ein Pulver (Auswahlmodus), sonst reiner Katalog. */
+  function pwCatalog(o) {
+    o = o || {};
+    const st = { b: '', q: '', s: 'A' };
+    openSheet({
+      title: o.use ? 'Pulver wählen' : 'Pulverkatalog', small: false,
+      render: () => '<div class="seg fit" role="tablist">' + [['A', 'Alle'], ['S', 'Schnell'], ['L', 'Langsam'], ['F', 'Flinte']].map((x) => '<button type="button" role="tab" aria-selected="' + (st.s === x[0]) + '" data-ps="' + x[0] + '">' + x[1] + '</button>').join('') + '</div>' +
+        '<div class="search" style="margin-top:10px"><span>' + I.search + '</span><input type="search" data-q placeholder="Pulver oder Hersteller" aria-label="Pulver suchen" autocomplete="off" autocapitalize="off" spellcheck="false"></div>' +
+        '<div class="hscroll" data-fbbox style="margin-top:6px"></div><p class="fgroup-f" data-cnt></p><div class="group" data-list></div>' +
+        note('Stand ' + PW_ASOF + '. Reihenfolge nach Abbrand, schnell zuerst. „Schnell“ steht für Kurzwaffenpulver, „Langsam“ für Büchsenpulver. Das ordnet die App nach dem Abbrandrang zu, es ist keine Herstellerangabe. Quellen: Abbrandtabelle von Hodgdon 2026, Reload Swiss, Vihtavuori, Explosia, Eurenco und Somchem.'),
+      mount: (root, e) => {
+        const q = root.querySelector('[data-q]'), cnt = root.querySelector('[data-cnt]'), box = root.querySelector('[data-list]'), fb = root.querySelector('[data-fbbox]');
+        const chip = (v, label, n) => '<button type="button" class="fchip" aria-pressed="' + (st.b === v) + '" data-pb="' + esc(v) + '">' + esc(label) + '<small>' + n + '</small></button>';
+        const draw = () => {
+          const base = pwFilter(st, 'b');
+          if (st.b && !base.some((x) => x.brand === st.b)) st.b = '';
+          const hits = pwFilter(st);
+          const sl = fb.scrollLeft;
+          fb.innerHTML = chip('', 'Alle Hersteller', base.length) + PW_ORDER.filter((b) => base.some((x) => x.brand === b)).map((b) => chip(b, b, base.filter((x) => x.brand === b).length)).join('');
+          fb.scrollLeft = sl;
+          cnt.textContent = plural(hits.length, 'Pulver', 'Pulver');
+          box.innerHTML = hits.map((x) => '<button type="button" class="row" data-pi="' + esc(x.id) + '"><div class="main"><div class="t">' + esc(pwName(x)) + '</div><div class="s">' + esc([pwTypeL(x), pwBand(x), x.old ? 'läuft aus' : ''].filter(Boolean).join(' · ')) + '</div></div>' + I.chev + '</button>').join('') ||
+            '<div class="row"><div class="main c-sec">Nichts gefunden.</div></div>';
+        };
+        q.addEventListener('input', () => { st.q = q.value; draw(); });
+        root.addEventListener('click', (ev) => {
+          const s = ev.target.closest('[data-ps]');
+          if (s) { st.s = s.dataset.ps; $$('.seg [data-ps]', root).forEach((b) => b.setAttribute('aria-selected', String(b.dataset.ps === st.s))); draw(); return; }
+          const b = ev.target.closest('[data-pb]');
+          if (b) { st.b = st.b === b.dataset.pb ? '' : b.dataset.pb; draw(); return; }
+          const r = ev.target.closest('[data-pi]');
+          if (r) pwSheet(IB_PW_BY[r.dataset.pi], { use: o.use, parent: e });
+        });
+        draw();
+      }
+    });
+  }
+
+  /* ================= Ladedaten im Tool: Auswahl nach Geschoss ================= */
+  /* Reload Swiss (24-ibref.js) und weitere Herstellerdaten (24b-ibld.js) in einer Liste. Nur Anzeige und Übernahme
+     gedruckter Herstellerwerte, nichts wird umgerechnet außer Gramm in grain. */
+  function ibLdTyp(s) {
+    const t = String(s || '');
+    if (/subson/i.test(t)) return 'sub';
+    if (/\(L\)|LRN|coat|beschicht|blei/i.test(t)) return 'lead';
+    if (/TAC-XP|Penetrator|Brass Solid|TTSX|TSX|monolith|Vollkupfer|E-Tip|Hexagon/i.test(t)) return 'mono';
+    if (/verkupfert|plated|FCP|HPCB|Heavy Plate|HB RN|Hybrid|\bHS\b/i.test(t)) return 'plated';
+    if (/HPBT|ELD|Match|SMK|Scenar|Hybrid Target|BTHP|OTM/i.test(t)) return 'match';
+    if (/JHP|XTP|HAP|\bHP\b|Hollow/i.test(t)) return 'hp';
+    if (/RNFP|\bFP\b|\bTC\b|FMJ-?FP/i.test(t)) return 'tc';
+    if (/\bSP\b|Teilmantel|Soft|Interlock|Oryx|Partition|Accubond|Classic|Evolution/i.test(t)) return 'hunt';
+    return 'fmj';
+  }
+  const IB_LD = (() => {
+    const out = [];
+    IB_REF.forEach((r) => {
+      const sp = String(r[3]).split(' ');
+      out.push({ cal: r[0], pw: r[1], gr: r[2], maker: sp[0], type: sp.slice(1).join(' '), name: r[3], mono: !!r[4], start: r[5], vS: r[6], max: r[8], vM: r[9], pM: r[10], barrel: r[11], col: r[12], src: IB_REF_SRC + ', Lauf ' + r[11] + ' mm', comp: false, sg: 0, mg: 0 });
+    });
+    IB_LD_RAW.forEach((r) => out.push({ cal: r[0], pw: r[1], gr: r[2], maker: r[3], type: r[4], name: r[3] + ' ' + r[4], mono: false, start: r[5], vS: r[6], max: r[7], vM: r[8], pM: r[9], col: r[10], barrel: r[11], src: IB_LD_SRC[r[12]], comp: !!r[13], sg: r[14], mg: r[15] }));
+    out.forEach((x) => { x.typ = x.mono ? 'mono' : ibLdTyp(x.name); });
+    return out;
+  })();
+  const ibLdFor = (cal, pw) => IB_LD.filter((x) => x.cal === cal && x.pw === pw);
+  const ibLdCount = (pw) => IB_LD.filter((x) => x.pw === pw).length;
+  const ibLdTypL = (t) => (IB_BTYP.find((x) => x[0] === t) || [, , , t])[3];
+  const ibLdSrcShort = (x) => (/^Explosia/.test(x.src) ? 'Lovex 2020' : /^Vihtavuori/.test(x.src) ? 'Vihtavuori 2025' : 'Reload Swiss 2025') + ', Lauf ' + x.barrel + ' mm';
+  const ibLdCharge = (gr, g) => nd(gr, g ? 2 : 1) + ' gr' + (g ? ' (' + nd(g, 3) + ' g)' : '');
+  const ibLdSrcTxt = (x) => x.src + ': ' + nd(x.gr, 0) + ' gr ' + x.name + ', Start ' + ibLdCharge(x.start, x.sg) + ', Max ' + ibLdCharge(x.max, x.mg) + (x.comp ? ' (gepresst)' : '') + ', OAL ' + nd(x.col, 2) + ' mm';
+  /* Freigegebene eigene Ladungen mit Chrono-Mittelwert. */
+  function ibOwnLoads(cal, pw) {
+    return live('load').filter((l) => l.status === 'Freigegeben' && +l.charge > 0 && ibCalFor(l.cal) && ibCalFor(l.cal).key === cal && ibPwFor(l.powder) && ibPwFor(l.powder).id === pw).map((l) => {
+      const vs = [];
+      live('chr').filter((c) => c.lid === l.id).forEach((c) => (Array.isArray(c.v) ? c.v : []).forEach((v) => { if (+v > 0) vs.push(c.unit === 'fps' ? v * 0.3048 : +v); }));
+      return { l, n: vs.length, mean: vs.length ? vs.reduce((a, b) => a + b, 0) / vs.length : 0 };
+    });
+  }
+  /* Auswahlliste in einem Formular. o: { cal(), pw(), gr(), pick(row), own(l) } */
+  function ibLdPicker(host, o) {
+    const st = { t: '', all: false, key: '' };
+    let rows = [];
+    const draw = () => {
+      const cal = o.cal(), pw = IB_PW_BY[o.pw()] ? o.pw() : (ibPwFor(o.pw()) || {}).id, gr = o.gr();
+      if (!cal || !pw) { host.innerHTML = ''; return; }
+      const k = IB_CAL_BY[cal], p = IB_PW_BY[pw];
+      const key = cal + '|' + pw;
+      if (key !== st.key) { st.key = key; st.t = ''; st.all = false; }
+      const own = o.own ? ibOwnLoads(cal, pw) : [];
+      const all = ibLdFor(cal, pw);
+      let h = '';
+      if (own.length) {
+        h += '<div class="ld-h">Deine Ladedaten (freigegeben)</div><div class="group">' + own.map((x, i) => '<button type="button" class="row" data-ldown="' + i + '"><div class="main"><div class="t">' + esc(nd(x.l.gr, 0) + ' gr ' + (x.l.bullet || '')) + '</div><div class="s">' + esc(nd(x.l.charge, 2) + ' gr · OAL ' + (x.l.oal ? nd(x.l.oal, 2) + ' mm' : '?') + (x.n ? ' · gemessen ' + n0(x.mean) + ' m/s (' + x.n + ' Schuss)' : ' · ohne Chrono')) + '</div></div><span class="chip ok">eigene</span></button>').join('') + '</div>';
+      }
+      if (!all.length) {
+        h += '<p class="c-sec small-note">Für ' + esc(ibPwLabel(p)) + ' in ' + esc(k.name) + ' liegen im Tool keine Herstellerdaten. Start- und Maximalladung aus der Ladetabelle des Pulverherstellers eintragen.</p>';
+        host.innerHTML = h; rows = []; st.own = own; return;
+      }
+      const types = Array.from(new Set(all.map((x) => x.typ)));
+      if (st.t && types.indexOf(st.t) < 0) st.t = '';
+      let list = all.filter((x) => !st.t || x.typ === st.t);
+      list = list.slice().sort((a, b) => (gr > 0 ? Math.abs(a.gr - gr) - Math.abs(b.gr - gr) : 0) || a.gr - b.gr || a.name.localeCompare(b.name));
+      const near = gr > 0 ? list.filter((x) => Math.abs(x.gr - gr) / gr <= 0.05).length : 0;
+      const max = st.all ? list.length : Math.max(6, near);
+      rows = list.slice(0, max);
+      h += '<div class="ld-h">Ladedaten im Tool · ' + all.length + ' Geschosse</div>';
+      if (types.length > 1) h += '<div class="hscroll ld-chips">' + [['', 'Alle']].concat(types.map((t) => [t, ibLdTypL(t)])).map((x) => '<button type="button" class="fchip" aria-pressed="' + (st.t === x[0]) + '" data-ldt="' + esc(x[0]) + '">' + esc(x[1]) + '</button>').join('') + '</div>';
+      if (gr > 0 && !near) h += '<p class="c-sec small-note">Kein Geschoss mit ' + esc(nd(gr, 0)) + ' gr (±5 %). Tippst du eine Zeile an, wird auch ihr Gewicht übernommen.</p>';
+      h += '<div class="group">' + rows.map((x, i) => '<button type="button" class="row" data-ldi="' + i + '"><div class="main"><div class="t">' + esc(nd(x.gr, 0) + ' gr ' + x.name) + '</div><div class="s wrap-t">' + esc('Start ' + ibLdCharge(x.start, x.sg) + ' · Max ' + ibLdCharge(x.max, x.mg) + (x.comp ? ' gepresst' : '')) + '</div><div class="s wrap-t">' + esc('OAL ' + nd(x.col, 2) + ' mm · ' + ibLdSrcShort(x) + ' · ' + ibLdTypL(x.typ)) + '</div></div>' + I.chev + '</button>').join('') + '</div>';
+      if (list.length > rows.length) h += '<button type="button" class="btn sm tint ld-more" data-ldall>Alle ' + list.length + ' zeigen</button>';
+      h += '<p class="c-sec small-note">Antippen übernimmt Geschoss, Gewicht, Startladung, Patronenlänge und Quelle. Mit der Startladung beginnen, die Maximalladung nie überschreiten. Die Patronenlänge der Quelle mit deinem Geschoss und Patronenlager prüfen.</p>';
+      host.innerHTML = h; st.own = own;
+    };
+    host.addEventListener('click', (ev) => {
+      const t = ev.target.closest('[data-ldt]');
+      if (t) { st.t = t.dataset.ldt; draw(); return; }
+      if (ev.target.closest('[data-ldall]')) { st.all = true; draw(); return; }
+      const r = ev.target.closest('[data-ldi]');
+      if (r && rows[+r.dataset.ldi]) { o.pick(rows[+r.dataset.ldi]); draw(); return; }
+      const w = ev.target.closest('[data-ldown]');
+      if (w && st.own && st.own[+w.dataset.ldown] && o.own) { o.own(st.own[+w.dataset.ldown].l); draw(); }
+    });
+    draw();
+    return draw;
+  }
+  /* Für das Pulver-Datenblatt: alle Zeilen je Kaliber. */
+  function ibLdPwHTML(p) {
+    const rows = IB_LD.filter((x) => x.pw === p.id);
+    if (!rows.length) return '';
+    const cals = Array.from(new Set(rows.map((x) => x.cal)));
+    return sec('Ladedaten im Tool', '<span class="meta">' + rows.length + '</span>') + cals.map((cal) => {
+      const rs = rows.filter((x) => x.cal === cal).sort((a, b) => a.gr - b.gr || a.name.localeCompare(b.name));
+      return '<details class="ld-cal"><summary>' + esc(IB_CAL_BY[cal].name) + '<small>' + rs.length + ' Geschosse</small></summary><div class="group">' + rs.map((x) => '<div class="row"><div class="main"><div class="t">' + esc(nd(x.gr, 0) + ' gr ' + x.name) + '</div><div class="s wrap-t">' + esc('Start ' + ibLdCharge(x.start, x.sg) + ' · Max ' + ibLdCharge(x.max, x.mg) + (x.comp ? ' gepresst' : '') + ' · OAL ' + nd(x.col, 2) + ' mm · ' + ibLdSrcShort(x)) + '</div></div></div>').join('') + '</div></details>';
+    }).join('') + note('Quelle: ' + Array.from(new Set(rows.map((x) => x.src))).join('; ') + '. Werte wie gedruckt. Lovex druckt Gramm, die grain-Werte sind daraus umgerechnet.');
+  }
 
   /* ================= Auswertung & Prognose ================= */
   function rangeFrom(r) { return r === '365' ? addDays(today(), -364) : r === 'all' ? '' : addDays(today(), -89); }
@@ -4128,6 +6008,29 @@
       });
     });
     return out.filter((x) => daysSince(x.date) >= -730).sort((a, b) => a.date.localeCompare(b.date));
+  }
+  /* Kosten pro Schuss mit drei Nachkommastellen unter 1 €. */
+  const eurS = (x) => (x < 1 ? x.toLocaleString('de-DE', { minimumFractionDigits: 3, maximumFractionDigits: 3 }) + '\u00a0€' : eur(x));
+  function reloadSavings(ss) {
+    const by = new Map();
+    ss.forEach((s) => sesGuns(s).forEach((x) => {
+      const a = G(x.aid);
+      if (!a || a.kind !== 'Wiederladung' || !(+x.rounds > 0) || !a.cal) return;
+      const uc = unitCost(a);
+      if (uc == null) return;
+      const e = by.get(a.cal) || { cal: a.cal, n: 0, c: 0 };
+      e.n += +x.rounds; e.c += uc * x.rounds; by.set(a.cal, e);
+    }));
+    const out = [];
+    by.forEach((e) => {
+      const fab = live('ammo').filter((a) => a.kind !== 'Wiederladung' && a.cal === e.cal);
+      let q = 0, p = 0;
+      fab.forEach((a) => buysOf(a).forEach((b) => { if (!b.corr && !b.bid && +b.qty > 0 && +b.price > 0) { q += +b.qty; p += +b.price; } }));
+      if (!q) return;
+      const fp = p / q, wl = e.c / e.n;
+      out.push({ cal: e.cal, n: e.n, wl, fab: fp, save: (fp - wl) * e.n });
+    });
+    return out.sort((a, b) => b.n - a.n);
   }
   function analytics() {
     openSheet({
@@ -4182,13 +6085,16 @@
         if (costAny) {
           const n = new Date();
           const cm = [];
-          for (let i = 5; i >= 0; i--) { const d = new Date(n.getFullYear(), n.getMonth() - i, 1); const k = d.getFullYear() + '-' + pad(d.getMonth() + 1) + '-'; let c = 0; live('ses').forEach((s) => { if (String(s.date || '').startsWith(k)) { const x = sesCost(s); if (x != null) c += x; } }); cm.push({ l: MON[d.getMonth()], c }); }
+          for (let i = (r === '90' ? 2 : 11); i >= 0; i--) { const d = new Date(n.getFullYear(), n.getMonth() - i, 1); const k = d.getFullYear() + '-' + pad(d.getMonth() + 1) + '-'; let c = 0; live('ses').forEach((s) => { if (String(s.date || '').startsWith(k)) { const x = sesCost(s); if (x != null) c += x; } }); cm.push({ l: MON[d.getMonth()] + (d.getFullYear() !== n.getFullYear() ? ' ' + String(d.getFullYear()).slice(2) : ''), c }); }
           const cmx = Math.max.apply(null, [1].concat(cm.map((x) => x.c)));
-          h += sec('Munitionskosten pro Monat') + '<div class="card hbars">' + cm.map((x) => '<div class="hb"><div class="hb-t"><span>' + x.l + '</span><b>' + eur0(x.c) + '</b></div>' + progHTML(x.c / cmx, 'acc') + '</div>').join('') + '</div>' + note('Berechnet mit dem heutigen Durchschnittspreis je Sorte.');
+          h += sec('Verbrauch pro Monat', '<button type="button" class="link" data-act="expenses">Ausgaben</button>') + '<div class="card hbars">' + cm.map((x) => '<div class="hb"><div class="hb-t"><span>' + x.l + '</span><b>' + eur0(x.c) + '</b></div>' + progHTML(x.c / cmx, 'acc') + '</div>').join('') + '</div>' + note('Berechnet mit dem heutigen Durchschnittspreis je Sorte.');
         }
+        // Wiederladen gegen Fabrikmunition, je Kaliber im gewählten Zeitraum
+        const sv2 = reloadSavings(ss);
+        if (sv2.length) h += sec('Wiederladen gegen Fabrik') + '<div class="group">' + sv2.map((x) => '<div class="row"><span class="ico acc">' + I.bullet + '</span><div class="main"><div class="t">' + esc(x.cal) + '</div><div class="s wrap-t">' + esc(eurS(x.wl) + ' statt ' + eurS(x.fab) + ' pro Schuss · ' + n0(x.n) + ' Schuss selbst geladen') + '</div></div><div class="end"><div class="v' + (x.save < 0 ? ' c-bad' : '') + '">' + eur0(Math.abs(x.save)) + '</div><div class="vs">' + (x.save >= 0 ? 'gespart' : 'Mehrkosten') + '</div></div></div>').join('') + '</div>' + note('Material laut deinen Chargen gegen den Durchschnittspreis deiner gekauften Fabrikmunition im selben Kaliber. Ohne Presse, Zubehör und Zeit.');
         // Prognose
         const fc = forecastItems().slice(0, 10);
-        if (fc.length) h += sec('Als Nächstes fällig') + '<div class="group">' + fc.map((x) => { const d = daysSince(x.date); const when = d >= 0 ? 'jetzt fällig' : 'in ' + plural(-d, 'Tag', 'Tagen'); return '<button type="button" class="row" data-act="' + esc(x.act) + '"><span class="ico ' + (d >= 0 ? 'bad' : -d <= 30 ? 'warn' : '') + '">' + x.icon + '</span><div class="main"><div class="t">' + esc(x.title) + '</div><div class="s">' + esc(x.sub) + '</div></div><div class="end"><div class="v">' + (d >= 0 ? 'jetzt' : dayMon(x.date)) + '</div><div class="vs">' + esc(when) + '</div></div>' + I.chev + '</button>'; }).join('') + '</div>' + note('Geschätzt aus deinem Schusstempo der letzten 90 Tage und den Zeitintervallen.');
+        if (fc.length) h += sec('Als Nächstes fällig') + '<div class="group">' + fc.map((x) => { const d = daysSince(x.date); const when = d >= 0 ? 'fällig' : 'in ' + plural(-d, 'Tag', 'Tagen'); return '<button type="button" class="row" data-act="' + esc(x.act) + '"><span class="ico ' + (d >= 0 ? 'bad' : -d <= 30 ? 'warn' : '') + '">' + x.icon + '</span><div class="main"><div class="t">' + esc(x.title) + '</div><div class="s">' + esc(x.sub) + '</div></div><div class="end"><div class="v">' + (d >= 0 ? 'jetzt' : dayMon(x.date)) + '</div><div class="vs">' + esc(when) + '</div></div>' + I.chev + '</button>'; }).join('') + '</div>' + note('Geschätzt aus deinem Schusstempo der letzten 90 Tage und den Zeitintervallen.');
         // Vorrat
         const from90 = addDays(today(), -89);
         const use90 = new Map();
@@ -4213,6 +6119,7 @@
     live('chr').forEach((c) => { const s = chrStats(c); ev.push({ date: c.date, c: c.c, f: 'stock', icon: I.gauge, title: 'Chrono' + (s.n ? ': ' + n0(c.unit === 'fps' ? s.fps : s.mean) + (c.unit === 'fps' ? ' fps' : ' m/s') : ''), sub: chrName(c), act: 'showChr:' + c.id }); });
     live('ammo').forEach((a) => buysOf(a).forEach((b) => { if (!b.bid && !b.corr && +b.qty > 0) ev.push({ date: b.date, c: 0, f: 'stock', icon: I.box, title: '+' + n0(b.qty) + ' ' + a.name, sub: +b.price ? eur(+b.price) : 'Zugang', act: 'showAmmo:' + a.id }); }));
     live('comp').forEach((x) => buysOf(x).forEach((b) => { if (!b.corr && +b.qty > 0) ev.push({ date: b.date, c: 0, f: 'stock', icon: I.stack, title: '+' + fq(b.qty, compUnit(x)) + ' ' + compUnit(x) + ' ' + x.name, sub: +b.price ? eur(+b.price) : 'Zugang', act: 'showComp:' + x.id }); }));
+    live('exp').forEach((e) => ev.push({ date: e.date, c: e.c, f: 'exp', icon: expIcon(e.cat), title: (e.title || expCat(e.cat)[1]) + ': ' + eur(+e.amt), sub: expCat(e.cat)[1], act: 'expEdit:' + e.id }));
     return ev.filter((e) => validDate(e.date)).sort((a, b) => b.date.localeCompare(a.date) || (+b.c || 0) - (+a.c || 0));
   }
   function historySheet() {
@@ -4221,7 +6128,7 @@
       title: 'Verlauf', live: true,
       render: () => {
         const all = historyEvents().filter((e) => filter === 'all' || e.f === filter);
-        let h = '<div class="hscroll" style="margin-top:4px">' + [['all', 'Alles'], ['train', 'Training'], ['maint', 'Wartung'], ['stock', 'Lager & Laden']].map((x) => '<button type="button" class="fchip" aria-pressed="' + (filter === x[0]) + '" data-hf="' + x[0] + '">' + x[1] + '</button>').join('') + '</div>';
+        let h = '<div class="hscroll" style="margin-top:4px">' + [['all', 'Alles'], ['train', 'Training'], ['maint', 'Wartung'], ['stock', 'Lager & Laden'], ['exp', 'Ausgaben']].map((x) => '<button type="button" class="fchip" aria-pressed="' + (filter === x[0]) + '" data-hf="' + x[0] + '">' + x[1] + '</button>').join('') + '</div>';
         if (!all.length) return h + '<div style="margin-top:16px">' + emptyHTML(I.clock, 'Noch nichts passiert', 'Hier erscheint alles, was du einträgst: Termine, Wartung, Einkäufe, Chargen und Messungen.', '') + '</div>';
         let cur = '';
         all.slice(0, limit).forEach((e) => {
@@ -4393,6 +6300,97 @@
     setTimeout(() => URL.revokeObjectURL(url), 30000);
   }
 
+  /* ================= Ausgaben ================= */
+  /* Sammelt alle Kosten: Kaufpreise von Waffen und Ausstattung, Zugänge von Munition und Komponenten,
+     Kosten bei Terminen (Standgebühr, Startgeld) und eigene Ausgaben (Typ 'exp').
+     Selbst geladene Munition zählt nicht extra: ihr Material steckt schon in den Komponenten. */
+  const EXP_CATS = [
+    ['waffe', 'Waffen', 'wrench'], ['kit', 'Ausstattung', 'scope'], ['muni', 'Munition', 'box'], ['comp', 'Komponenten', 'stack'],
+    ['wbk', 'Behörde & WBK', 'doc'], ['verein', 'Verein & Verband', 'shield'], ['training', 'Standgebühr & Training', 'timer'],
+    ['match', 'Wettkampf & Startgeld', 'target'], ['kurs', 'Lehrgang & Fortbildung', 'sparkle'], ['vers', 'Versicherung', 'shield'],
+    ['pflege', 'Pflege & Werkzeug', 'wrench'], ['reise', 'Fahrt & Reise', 'pin'], ['sonst', 'Sonstiges', 'euro']
+  ];
+  const EXP_OWN = EXP_CATS.slice(4);
+  const expCat = (k) => EXP_CATS.find((c) => c[0] === k) || EXP_CATS[EXP_CATS.length - 1];
+  const expIcon = (k) => I[expCat(k)[2]] || I.doc;
+  /* Alle Posten als flache Liste: { date, cat, amt, t, s, act } */
+  function expItems() {
+    return memo('expItems', () => {
+      const out = [];
+      const add = (date, cat, amt, t, s, act) => { const a = +amt; if (a > 0) out.push({ date: validDate(date) ? date : '', cat, amt: a, t, s, act }); };
+      /* Ohne Kaufdatum zählt der Preis nur im Gesamtbetrag: das Anlagedatum in der App sagt nichts über das Kaufjahr. */
+      live('gun').forEach((g) => add(g.acquired, 'waffe', g.price, g.name, 'Kaufpreis', 'showGun:' + g.id));
+      live('kit').forEach((k) => add(k.bought, 'kit', k.price, k.name, k.cat, 'showKit:' + k.id));
+      live('ammo').forEach((a) => buysOf(a).forEach((b) => { if (!b.corr && !b.bid) add(b.date, 'muni', b.price, a.name, [n0(+b.qty) + ' Stk', b.init ? 'Anfangsbestand' : b.shop].filter(Boolean).join(' · '), 'showAmmo:' + a.id); }));
+      live('comp').forEach((c) => buysOf(c).forEach((b) => { if (!b.corr) add(b.date, 'comp', b.price, c.name, [c.cat, b.init ? 'Anfangsbestand' : b.shop].filter(Boolean).join(' · '), 'showComp:' + c.id); }));
+      live('ses').forEach((s) => add(s.date, s.kind === 'Match' ? 'match' : 'training', s.fee, s.disc || s.kind || 'Termin', [s.place, 'beim Termin'].filter(Boolean).join(' · '), 'showSes:' + s.id));
+      live('exp').forEach((e) => add(e.date, e.cat || 'sonst', e.amt, e.title || expCat(e.cat)[1], expCat(e.cat)[1], 'expEdit:' + e.id));
+      return out.sort((a, b) => String(b.date).localeCompare(String(a.date)) || b.amt - a.amt);
+    });
+  }
+  function expSummary(year) {
+    const it = expItems(), y = String(year);
+    const inY = it.filter((x) => x.date.slice(0, 4) === y);
+    const by = new Map();
+    inY.forEach((x) => by.set(x.cat, (by.get(x.cat) || 0) + x.amt));
+    return { all: sum(it, (x) => x.amt), year: sum(inY, (x) => x.amt), items: inY, by: EXP_CATS.filter((c) => by.has(c[0])).map((c) => ({ k: c[0], l: c[1], v: by.get(c[0]) })).sort((a, b) => b.v - a.v) };
+  }
+  function expYears() {
+    const ys = new Set([new Date().getFullYear()]);
+    expItems().forEach((x) => { if (x.date) ys.add(+x.date.slice(0, 4)); });
+    return Array.from(ys).sort((a, b) => b - a);
+  }
+  const EXP_ST = { y: new Date().getFullYear() };
+  function expensesSheet() {
+    const st = EXP_ST;
+    st.y = new Date().getFullYear();
+    openSheet({
+      title: 'Ausgaben', live: true,
+      right: { label: 'Eintragen', fn: () => expForm(null) },
+      render: () => {
+        const s = expSummary(st.y), ys = expYears();
+        let h = '<div class="tiles t2"><div class="tile"><b>' + eur0(s.year) + '</b><span>Ausgaben ' + st.y + '</span></div><div class="tile"><b>' + eur0(s.all) + '</b><span>Gesamt seit Beginn</span></div></div>';
+        if (ys.length > 1) h += '<div class="hscroll" style="margin-top:12px">' + ys.map((y) => '<button type="button" class="fchip" aria-pressed="' + (y === st.y) + '" data-ey="' + y + '">' + y + '</button>').join('') + '</div>';
+        if (s.by.length) {
+          const mx = s.by[0].v;
+          h += sec('Nach Bereich', '<span class="meta">' + st.y + '</span>') + '<div class="group">' + s.by.map((c) => '<div class="row exp-r"><span class="ico">' + expIcon(c.k) + '</span><div class="main"><div class="t">' + esc(c.l) + '</div><div class="exp-bar"><i style="width:' + Math.max(2, round((c.v / mx) * 100, 1)) + '%"></i></div></div><div class="end"><div class="v">' + eur0(c.v) + '</div><div class="vs">' + (c.v / s.year < 0.005 ? '< 1' : n0((c.v / s.year) * 100)) + ' %</div></div></div>').join('') + '</div>';
+        }
+        h += sec('Einträge', '<span class="meta">' + s.items.length + '</span>');
+        h += s.items.length ? '<div class="group">' + s.items.map((x) => '<button type="button" class="row" data-act="' + esc(x.act) + '"><span class="ico">' + expIcon(x.cat) + '</span><div class="main"><div class="t">' + esc(x.t) + '</div><div class="s">' + esc([fd(x.date), x.s].filter(Boolean).join(' · ')) + '</div></div><div class="end"><div class="v">' + eur(x.amt) + '</div></div>' + I.chev + '</button>').join('') + '</div>'
+          : '<div class="card c-sec" style="font-size:15px">Für ' + st.y + ' ist noch nichts erfasst.</div>';
+        const nd0 = expItems().filter((x) => !x.date);
+        if (nd0.length) h += sec('Ohne Kaufdatum', '<span class="meta">' + eur0(sum(nd0, (x) => x.amt)) + '</span>') + '<div class="group">' + nd0.map((x) => '<button type="button" class="row" data-act="' + esc(x.act) + '"><span class="ico warn">' + expIcon(x.cat) + '</span><div class="main"><div class="t">' + esc(x.t) + '</div><div class="s">' + esc(x.s) + ' · Datum fehlt</div></div><div class="end"><div class="v">' + eur(x.amt) + '</div></div>' + I.chev + '</button>').join('') + '</div>' + note('Diese Preise zählen nur im Gesamtbetrag. Trag bei der Waffe „Erworben am“ oder bei der Ausstattung „Gekauft am“ ein, dann landen sie im richtigen Jahr.');
+        h += '<div class="btns one"><button type="button" class="btn" data-act="expNew">' + I.plus + ' Ausgabe eintragen</button></div>';
+        h += note('Gezählt werden Kaufpreise von Waffen und Ausstattung, Zugänge von Munition und Komponenten (mit Preis), Kosten bei Terminen und deine eigenen Einträge. Selbst geladene Munition zählt nicht doppelt, ihr Material steckt in den Komponenten.');
+        return h;
+      },
+      mount: (root) => root.addEventListener('click', (ev) => { const b = ev.target.closest('[data-ey]'); if (b) { st.y = +b.dataset.ey; refresh(); } })
+    });
+  }
+  function expForm(e) {
+    const isNew = !e;
+    openForm({
+      title: isNew ? 'Ausgabe' : 'Ausgabe bearbeiten',
+      sections: [
+        { fields: [{ k: 'cat', l: 'Bereich', type: 'select', req: 1, opts: EXP_OWN.map((c) => [c[0], c[1]]) }, { k: 'title', l: 'Wofür', ph: 'z. B. WBK-Eintrag, Jahresbeitrag', req: 1, chips: Array.from(new Set(live('exp').sort((a, b) => String(b.date).localeCompare(String(a.date))).map((x) => x.title).filter(Boolean))).slice(0, 4) }] },
+        { fields: [{ k: 'date', l: 'Datum', type: 'date', req: 1 }, { k: 'amt', l: 'Betrag', type: 'num', req: 1, min: 0.01, unit: '€' }, { k: 'note', l: 'Notiz', ph: 'optional' }] }
+      ],
+      values: e ? clone(e) : { date: today(), cat: 'verein' },
+      onDelete: isNew ? null : () => removeRec(e.id, 'Ausgabe gelöscht'),
+      onSave(v) {
+        save(Object.assign(isNew ? { t: 'exp' } : clone(e), { cat: v.cat, title: String(v.title || '').trim(), date: v.date, amt: v.amt, note: v.note || '' })).then(() => { if (validDate(v.date)) EXP_ST.y = +v.date.slice(0, 4); refresh(); toast('Ausgabe gespeichert'); });
+      }
+    });
+  }
+  /* Kompakte Zeile für die Übersicht. */
+  function expHomeRow() {
+    const y = new Date().getFullYear(), s = expSummary(y);
+    if (!s.all) return '';
+    const top = s.by[0], same = Math.abs(s.all - s.year) < 0.005;
+    const sub = s.year ? (top ? 'Größter Posten: ' + top.l + ' ' + eur0(top.v) : '') : 'In ' + y + ' noch nichts erfasst';
+    return sec('Ausgaben', '<button type="button" class="link" data-act="expenses">Alle</button>') + '<div class="group"><button type="button" class="row" data-act="expenses"><span class="ico acc">' + I.euro + '</span><div class="main"><div class="t">' + eur0(s.year) + ' in ' + y + '</div><div class="s">' + esc(sub) + '</div></div>' + (same ? '' : '<div class="end"><div class="v">' + eur0(s.all) + '</div><div class="vs">gesamt</div></div>') + I.chev + '</button></div>';
+  }
+
   /* ================= Einstellungen & Sync ================= */
   function settings() {
     openSheet({
@@ -4401,16 +6399,17 @@
         const ch = changesSinceExport();
         const lvl = !META.lastExport ? 'bad' : ch ? 'warn' : 'ok';
         const withPhotos = META.syncPhotos !== false;
-        let h = sec('Sync über iCloud Drive');
+        let h = sec('Sync über ' + CLOUD);
         h += '<div class="group"><div class="row"><span class="ico ' + lvl + '">' + I.up + '</span><div class="main"><div class="t">' + (META.lastExport ? 'Gesichert ' + relTime(META.lastExport) : 'Noch nie gesichert') + '</div><div class="s wrap-t">' + (ch ? plural(ch, 'Änderung', 'Änderungen') + ' seit der letzten Sicherung' : META.lastExport ? 'Alles gesichert' : 'Sichere jetzt, damit nichts verloren geht') + '</div></div></div>' +
           (META.lastImport ? '<div class="row"><span class="ico">' + I.down + '</span><div class="main"><div class="t">Geladen ' + relTime(META.lastImport) + '</div><div class="s wrap-t">' + esc(META.lastImportInfo || '') + '</div></div></div>' : '') +
           '<button type="button" class="row" data-act="togglePhotos"><span class="ico">' + I.image + '</span><div class="main"><div class="t">Fotos mitsichern</div><div class="s">' + (withPhotos ? 'An – Sync-Datei enthält alle Fotos' : 'Aus – Fotos bleiben auf diesem Gerät') + '</div></div><span class="switch"><input type="checkbox" tabindex="-1" aria-hidden="true" disabled' + (withPhotos ? ' checked' : '') + '><i></i></span></button></div>';
-        h += '<div class="btns one"><button type="button" class="btn" data-act="exportData">' + I.up + ' In iCloud Drive sichern</button><button type="button" class="btn tint" data-act="importFile">' + I.down + ' Aus iCloud Drive laden</button></div>';
-        h += '<div class="card" style="margin-top:12px;font-size:15px"><b>So bleiben iPhone, iPad und Mac gleich</b><ol style="margin:8px 0 0;padding-left:20px;color:var(--sec)">' +
-          '<li style="margin-bottom:6px">Bevor du auf einem Gerät weitermachst: <b style="color:var(--ink)">Laden</b> und die Datei „' + SYNC_NAME + '“ aus iCloud Drive wählen.</li>' +
-          (IS_TOUCH ? '<li>Danach: <b style="color:var(--ink)">Sichern</b> → „In Dateien sichern“ → iCloud Drive → dieselbe Datei ersetzen.</li>' : '<li>Danach: <b style="color:var(--ink)">Sichern</b>. Am Mac landet die Datei im Download-Ordner. Zieh sie nach iCloud Drive und ersetze die alte.</li>') +
+        h += '<div class="btns one"><button type="button" class="btn" data-act="exportData">' + I.up + ' In ' + CLOUD + ' sichern</button><button type="button" class="btn tint" data-act="importFile">' + I.down + ' Aus ' + CLOUD + ' laden</button></div>';
+        h += '<div class="card" style="margin-top:12px;font-size:15px"><b>So bleiben ' + DEVICES + ' gleich</b><ol style="margin:8px 0 0;padding-left:20px;color:var(--sec)">' +
+          '<li style="margin-bottom:6px">Bevor du auf einem Gerät weitermachst: <b style="color:var(--ink)">Laden</b> und die Datei „' + SYNC_NAME + '“ aus ' + CLOUD + ' wählen.</li>' +
+          (IS_ANDROID ? '<li>Danach: <b style="color:var(--ink)">Sichern</b> → „Drive“ wählen. Google Drive legt dabei eine neue Kopie an: beim nächsten Laden die neueste nehmen, alte Kopien kannst du löschen.</li>' : IS_TOUCH ? '<li>Danach: <b style="color:var(--ink)">Sichern</b> → „In Dateien sichern“ → iCloud Drive → dieselbe Datei ersetzen.</li>' : '<li>Danach: <b style="color:var(--ink)">Sichern</b>. Am Mac landet die Datei im Download-Ordner. Zieh sie nach iCloud Drive und ersetze die alte.</li>') +
           '</ol><p style="margin:10px 0 0;color:var(--sec)">Laden führt zusammen: Neueres gewinnt, nichts wird blind überschrieben. Löschungen werden mit übertragen.</p></div>';
         h += sec('Übersicht & Berichte') + '<div class="group">' +
+          '<button type="button" class="row" data-act="expenses"><span class="ico acc">' + I.euro + '</span><div class="main"><div class="t">Ausgaben</div><div class="s">Gesamt und je Jahr, nach Bereichen</div></div>' + I.chev + '</button>' +
           '<button type="button" class="row" data-act="analytics"><span class="ico acc">' + I.chart + '</span><div class="main"><div class="t">Auswertung</div><div class="s">Verlauf, Kosten, Prognosen, Vorrat</div></div>' + I.chev + '</button>' +
           '<button type="button" class="row" data-act="history"><span class="ico acc">' + I.clock + '</span><div class="main"><div class="t">Verlauf</div><div class="s">Alles, was du eingetragen hast</div></div>' + I.chev + '</button>' +
           '<button type="button" class="row" data-act="gallery"><span class="ico acc">' + I.image + '</span><div class="main"><div class="t">Fotos</div><div class="s">' + plural(live('photo').length, 'Foto', 'Fotos') + '</div></div>' + I.chev + '</button>' +
@@ -4419,10 +6418,10 @@
           '<button type="button" class="row" data-act="optCat:L"><span class="ico acc">' + I.scope + '</span><div class="main"><div class="t">Optiken für Langwaffen</div><div class="s">' + plural(optUseCount('L'), 'Optik', 'Optiken') + ' · Rotpunkt, Prisma, LPVO, Zielfernrohr</div></div>' + I.chev + '</button>' +
           '<button type="button" class="row" data-act="optCat:K"><span class="ico acc">' + I.scope + '</span><div class="main"><div class="t">Optiken für Kurzwaffen</div><div class="s">' + plural(optUseCount('K'), 'Optik', 'Optiken') + ' · Rotpunkt und Reflexvisiere</div></div>' + I.chev + '</button>' +
           '<button type="button" class="row" data-act="optCat:A"><span class="ico">' + I.search + '</span><div class="main"><div class="t">Alle Optiken</div><div class="s">' + plural(OPTICS_DB.length, 'Eintrag', 'Einträge') + ' mit Datenblatt, Stand ' + OPTICS_ASOF + '</div></div>' + I.chev + '</button></div>';
-        h += sec('Waffen-Katalog') + '<div class="group"><button type="button" class="row" data-act="gunCat"><span class="ico acc">' + I.target + '</span><div class="main"><div class="t">Waffen-Katalog</div><div class="s">' + plural(GUNS_DB.length, 'Modell', 'Modelle') + ' mit Datenblatt und Optik-Montage, Stand ' + GUNS_ASOF + '</div></div>' + I.chev + '</button></div>';
+        h += sec('Kataloge') + '<div class="group"><button type="button" class="row" data-act="gunCat"><span class="ico acc">' + I.target + '</span><div class="main"><div class="t">Waffen-Katalog</div><div class="s">' + plural(GUNS_DB.length, 'Modell', 'Modelle') + ' mit Datenblatt und Optik-Montage, Stand ' + GUNS_ASOF + '</div></div>' + I.chev + '</button><button type="button" class="row" data-act="pwCat"><span class="ico acc">' + I.drop + '</span><div class="main"><div class="t">Pulverkatalog</div><div class="s">' + IB_PW.length + ' Pulver, ' + IB_LD.length + ' Zeilen Herstellerladedaten</div></div>' + I.chev + '</button></div>';
         h += sec('Daten übernehmen') + '<div class="group"><button type="button" class="row" data-act="importText"><span class="ico">' + I.doc + '</span><div class="main"><div class="t">Aus der alten Schützenbuch-Version</div><div class="s">Backup-Text einfügen</div></div>' + I.chev + '</button></div>';
         h += sec('Anpassen') + '<div class="group"><button type="button" class="row" data-act="discs"><span class="ico">' + I.timer + '</span><div class="main"><div class="t">Eigene Disziplinen</div><div class="s">' + ((cfg().disc || []).length ? plural((cfg().disc || []).length, 'eigener Eintrag', 'eigene Einträge') : 'Ergänzen, was in der Liste fehlt') + '</div></div>' + I.chev + '</button>' +
-          '<button type="button" class="row" data-act="onboarding"><span class="ico">' + I.sparkle + '</span><div class="main"><div class="t">Einführung ansehen</div><div class="s">Die wichtigsten Funktionen in fünf Schritten</div></div>' + I.chev + '</button></div>';
+          '<button type="button" class="row" data-act="onboarding"><span class="ico">' + I.sparkle + '</span><div class="main"><div class="t">Einführung ansehen</div><div class="s">Die wichtigsten Funktionen in ' + ['', '', '', '', 'vier', 'fünf', 'sechs', 'sieben'][ONB.length] + ' Schritten</div></div>' + I.chev + '</button></div>';
         let cnt = 0; M.forEach((r) => { if (!r.del && r.t !== 'cfg') cnt++; });
         h += sec('Über die App') + '<div class="group"><div class="kv"><span>Version</span><b>' + VERSION + '</b></div><div class="kv"><span>Einträge auf diesem Gerät</span><b>' + n0(cnt) + '</b></div><div class="kv"><span>Installiert</span><b>' + (STANDALONE ? 'Ja, als App' : 'Nein, im Browser') + '</b></div><div class="kv"><span>Speicher</span><b>' + (Store.ls ? 'Einfacher Speicher' : 'Gerätespeicher (IndexedDB)') + '</b></div></div>';
         h += '<div class="del-zone"><button type="button" class="btn danger" data-act="reset">' + I.trash + ' Alle Daten auf diesem Gerät löschen</button></div>';
@@ -4438,9 +6437,11 @@
   function exportData() {
     const payload = syncPayload();
     const json = JSON.stringify(payload);
-    shareFile(new Blob([json], { type: 'application/json' }), SYNC_NAME, 'application/json').then((ok) => {
+    /* Chrome auf Android teilt keine JSON-Dateien, als Text geteilt erscheint Google Drive in der Auswahl. Der Inhalt bleibt dieselbe JSON-Datei. */
+    const type = IS_ANDROID ? 'text/plain' : 'application/json';
+    shareFile(new Blob([json], { type }), SYNC_NAME, type).then((ok) => {
       if (!ok) { toast('Sicherung abgebrochen'); return; }
-      markExported(payload.exported).then(() => toast(IS_TOUCH ? 'Gesichert' : 'Im Download-Ordner – bitte nach iCloud Drive ziehen'));
+      markExported(payload.exported).then(() => toast(IS_TOUCH ? 'Gesichert' : 'Im Download-Ordner – bitte nach ' + CLOUD + ' ziehen'));
     });
   }
   const ID_RE = /^[A-Za-z0-9_-]{1,64}$/;
@@ -4517,7 +6518,7 @@
     });
   }
   async function resetAll() {
-    const val = await confirmDlg({ title: 'Alle Daten löschen?', msg: 'Alles auf diesem Gerät wird gelöscht. Deine Sync-Datei in iCloud Drive bleibt erhalten.\n\nZum Bestätigen LÖSCHEN eingeben.', input: 'LÖSCHEN', ok: 'Löschen', danger: true });
+    const val = await confirmDlg({ title: 'Alle Daten löschen?', msg: 'Alles auf diesem Gerät wird gelöscht. Deine Sync-Datei in ' + CLOUD + ' bleibt erhalten.\n\nZum Bestätigen LÖSCHEN eingeben.', input: 'LÖSCHEN', ok: 'Löschen', danger: true });
     if (val == null) return;
     if (val.toUpperCase() !== 'LÖSCHEN') { toast('Nicht gelöscht – Eingabe stimmte nicht'); return; }
     await Store.clearAll();
@@ -4546,9 +6547,10 @@
   const ONB = [
     { icon: 'target', t: 'Dein Schießbuch', d: ['Waffen, Training, Munition und Wiederladen an einem Ort.', 'Jeder Termin rechnet Schusszähler, Wartung und Lagerbestand automatisch mit.'] },
     { icon: 'wrench', t: 'Waffen mit Wartungsplan', d: ['Der Assistent fragt Plattform, Angaben, Optik und Pflege ab und legt passende Intervalle an.', 'Optiken, Läufe und Magazine haben eigene Zähler. Abgebautes landet mit seiner Geschichte in der Teilekiste.'] },
-    { icon: 'timer', t: 'Training, das zählt', d: ['Termine mit Störungen und Timer-Import aus der Drills-App, dazu Bestzeit und Verlauf je Drill.', 'Trefferbilder mit Foto, Streukreis in MOA und mrad, dazu der Jahresnachweis.'] },
+    { icon: 'timer', t: 'Training, das zählt', d: ['Termine mit Störungen und Timer-Import aus der Drills-App, dazu Bestzeit und Verlauf je Drill.', 'Trefferbilder mit Foto, Streukreis in MOA und mrad, dazu der Jahresnachweis mit Bedürfnis-Check nach § 14 WaffG.'] },
+    { icon: 'gauge', t: 'Wiederladen mit Quelle', d: ['Jede Ladung mit Quelle und Charge. Ladedaten der Hersteller wählst du nach Geschoss aus, der Pulverkatalog kennt 252 Pulver.', 'Der Rechner zeigt, wie sich v0 und Druck verhalten, und lernt aus deinen Chrono-Messungen. Geladen wird nach Herstellerdaten, mit der Startladung beginnend.'] },
     { icon: 'chart', t: 'Auswertung und Prognose', d: ['Schuss pro Woche, Kosten pro Monat, Verteilung je Waffe und Kaliber.', 'Die App schätzt aus deinem Tempo, wann Wartung fällig ist und wie lange der Vorrat reicht.'] },
-    { icon: 'shield', t: 'Deine Daten gehören dir', d: ['Alles bleibt auf dem Gerät, ohne Konto und ohne Tracking.', 'Über eine Sync-Datei in iCloud Drive bleiben iPhone, iPad und Mac gleich. Die Versicherungsliste gibt es als PDF.'] }
+    { icon: 'shield', t: 'Deine Daten gehören dir', d: ['Alles bleibt auf dem Gerät, ohne Konto und ohne Tracking.', 'Über eine Sync-Datei in ' + CLOUD + ' bleiben ' + DEVICES + ' gleich. Die Versicherungsliste gibt es als PDF.'] }
   ];
   function onboarding() {
     let i = 0;
@@ -4613,6 +6615,10 @@
     newComp: () => compForm(),
     showComp,
     newLoad: () => loadForm(),
+    pwCat: () => pwCatalog({}),
+    newCalc: () => calcForm(),
+    showCalc, ibLadder: ibLadderForm, ibOwn: ibOwnFit, ibUseOwn: ibToggleOwn,
+    calcFromLoad: (lid) => { const l = G(lid); if (!l) return; const kc = ibCalFor(l.cal), pw = ibPwFor(l.powder); calcForm(null, { cal: kc ? kc.key : '9luger', bmaker: l.bullet, btyp: 'fmj', gr: l.gr, pw: pw ? pw.id : '', charge: l.charge, col: l.oal }); },
     showLoad, batch: batchForm, undoBatch,
     newChr: (lid) => chrForm(null, lid),
     showChr,
@@ -4630,7 +6636,11 @@
     discs: discForm,
     reset: resetAll,
     togglePhotos: () => { META.syncPhotos = META.syncPhotos === false; saveMeta(); refreshSheets(); toast(META.syncPhotos ? 'Fotos werden mitgesichert' : 'Fotos bleiben auf diesem Gerät'); },
-    hideInstall: () => { UI.hideInstall = true; saveUI(); renderView(); }
+    expenses: () => expensesSheet(),
+    expNew: () => expForm(null),
+    expEdit: (id) => { const e = G(id); if (e) expForm(e); },
+    hideInstall: () => { UI.hideInstall = true; saveUI(); renderView(); },
+    installApp: async () => { const e = window.__bip; if (!e) return; window.__bip = null; try { e.prompt(); await e.userChoice; } catch (err) { /* abgebrochen */ } renderView(); }
   };
 
   document.addEventListener('click', (ev) => {
@@ -4655,6 +6665,9 @@
     const a = ev.target.closest('a[data-tab]');
     if (a && a.dataset.tab === curTab()) { ev.preventDefault(); window.scrollTo({ top: 0, behavior: 'smooth' }); }
   });
+  /* Android/Chrome: Installationsangebot abfangen und als Knopf im Hinweis anbieten. */
+  window.addEventListener('beforeinstallprompt', (e) => { e.preventDefault(); window.__bip = e; if (!UI.hideInstall) renderView(); });
+  window.addEventListener('appinstalled', () => { window.__bip = null; UI.hideInstall = true; saveUI(); renderView(); });
   window.addEventListener('hashchange', () => { closeAllSheets(); MEMO.clear(); renderView(); window.scrollTo(0, 0); });
 
   function registerSW() {
@@ -4678,7 +6691,7 @@
   }
 
   // Für automatische Tests
-  window.__SB = { M, UI, META: () => META, parseNum, parseCSV, guessCols, buildRuns, mergePayload, chrStats, partState, partDue, gunRounds, gunRoundsAt, kitRounds, ammoStock, compStock, unitCost, nachweisText, syncPayload, doImport, grpStats, forecastItems };
+  window.__SB = { beduerfnis, addMonths, addDays, today, gunFrom, IB, ibFit, ibRun, ibPrior, ibOwnPts, ibCoef, IB_PW, IB_CAL, IB_LD, M, UI, META: () => META, parseNum, parseCSV, guessCols, buildRuns, mergePayload, chrStats, partState, partDue, gunRounds, gunRoundsAt, kitRounds, ammoStock, compStock, unitCost, nachweisText, syncPayload, doImport, grpStats, forecastItems };
 
   boot();
 
