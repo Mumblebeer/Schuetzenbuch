@@ -3,8 +3,8 @@
 'use strict';
 (function () {
   /* ================= Grundlagen ================= */
-  const VERSION = '3.22.0';
-  const TYPES = ['gun', 'ses', 'ammo', 'comp', 'load', 'brass', 'chr', 'cfg', 'kit', 'grp', 'photo', 'ibc', 'exp'];
+  const VERSION = '3.25.0';
+  const TYPES = ['gun', 'ses', 'ammo', 'comp', 'load', 'brass', 'chr', 'cfg', 'kit', 'grp', 'photo', 'ibc', 'exp', 'tgt', 'tdr', 'tpl'];
   const SYNC_NAME = 'Schuetzenbuch-Sync.json';
 
   const $ = (s, r) => (r || document).querySelector(s);
@@ -85,6 +85,7 @@
     phone: svgI('<rect x="7" y="2.5" width="10" height="19" rx="2.5"/><path d="M11 18.5h2"/>'),
     cal: svgI('<rect x="3.5" y="5" width="17" height="15.5" rx="2.5"/><path d="M3.5 10h17M8 3v4M16 3v4"/>'),
     trash: svgI('<path d="M4 7h16M9.5 7V4.5h5V7M6.5 7l1 13h9l1-13"/>'),
+    lock: svgI('<rect x="5" y="10.5" width="14" height="10" rx="2.2"/><path d="M8.2 10.5V7.8a3.8 3.8 0 0 1 7.6 0v2.7M12 14.6v2"/>'),
     clock: svgI('<path d="M3.5 12a8.5 8.5 0 1 0 2.5-6"/><path d="M3 4v4h4M12 7.5V12l3 2"/>'),
     camera: svgI('<path d="M4 8h3.2l1.6-2.5h6.4L16.8 8H20v11H4z"/><circle cx="12" cy="13.2" r="3.4"/>'),
     image: svgI('<rect x="3.5" y="5" width="17" height="14" rx="2"/><circle cx="9" cy="10" r="1.6"/><path d="M4 17l5-4.5 4 3.5 3-2.5 4 3.5"/>'),
@@ -735,13 +736,53 @@
         tx.onabort = () => reject(tx.error || new Error('Abgebrochen'));
       });
     },
+    /* Liefert die gespeicherten Zeilen, verschlüsselt ({id, iv, ct}) oder aus alten Versionen im Klartext. */
     async allRecords() {
-      if (this.ls) { try { return JSON.parse(localStorage.getItem('sb_rec') || '[]'); } catch (e) { return []; } }
+      if (this.ls) {
+        try { return JSON.parse(localStorage.getItem('sb_rec') || '[]').map((r) => (r && r.ct ? { id: r.id, iv: unb64(r.iv), ct: unb64(r.ct).buffer } : r)); } catch (e) { return []; }
+      }
       return (await this.run('rec', 'readonly', (os) => os.getAll())) || [];
     },
+    /* Schreibt nur verschlüsselt. Ohne Schlüssel wird nichts gespeichert. */
     async putRecords(list) {
-      if (this.ls) { localStorage.setItem('sb_rec', JSON.stringify(Array.from(M.values()))); return; }
-      await this.run('rec', 'readwrite', (os) => { list.forEach((r) => os.put(r)); return null; });
+      if (!Vault.key) throw new Error('Gesperrt – nichts gespeichert');
+      if (this.ls) {
+        const rows = await Promise.all(Array.from(M.values()).map(encRec));
+        localStorage.setItem('sb_rec', JSON.stringify(rows.map((r) => ({ id: r.id, iv: b64(r.iv), ct: b64(r.ct) }))));
+        return;
+      }
+      const rows = await Promise.all(list.map(encRec));
+      await this.run('rec', 'readwrite', (os) => { rows.forEach((r) => os.put(r)); return null; });
+    },
+    /* Alle Einträge mit neuem Schlüssel schreiben und den Schlüssel in einem Schritt tauschen. */
+    async rekey(recs, key, info) {
+      const old = Vault.key;
+      Vault.key = key;
+      let rows;
+      try { rows = await Promise.all(recs.map(encRec)); } catch (e) { Vault.key = old; throw e; }
+      if (this.ls) {
+        localStorage.setItem('sb_rec', JSON.stringify(rows.map((r) => ({ id: r.id, iv: b64(r.iv), ct: b64(r.ct) }))));
+        localStorage.setItem('sb_vault', JSON.stringify(info));
+      } else {
+        await new Promise((resolve, reject) => {
+          const tx = this.db.transaction(['rec', 'meta'], 'readwrite');
+          const os = tx.objectStore('rec');
+          rows.forEach((r) => os.put(r));
+          tx.objectStore('meta').put(info, 'vault');
+          tx.oncomplete = resolve;
+          tx.onerror = () => { Vault.key = old; reject(tx.error); };
+          tx.onabort = () => { Vault.key = old; reject(tx.error || new Error('Abgebrochen')); };
+        });
+      }
+      Vault.info = info;
+    },
+    async loadVault() {
+      if (this.ls) { try { return JSON.parse(localStorage.getItem('sb_vault') || 'null'); } catch (e) { return null; } }
+      return (await this.run('meta', 'readonly', (os) => os.get('vault'))) || null;
+    },
+    async saveVault(v) {
+      if (this.ls) { localStorage.setItem('sb_vault', JSON.stringify(v)); return; }
+      await this.run('meta', 'readwrite', (os) => os.put(v, 'vault'));
     },
     async loadMeta() {
       if (this.ls) { try { return JSON.parse(localStorage.getItem('sb_meta') || '{}'); } catch (e) { return {}; } }
@@ -761,6 +802,9 @@
   const live = (t) => { const out = []; M.forEach((o) => { if (o.t === t && !o.del) out.push(o); }); return out; };
   const G = (id) => { if (!id) return null; const o = M.get(id); return o && !o.del ? o : null; };
   const cfg = () => G('cfg') || { id: 'cfg', t: 'cfg', disc: [] };
+  /* Wiederladen ein- oder ausgeblendet (gilt auf allen Geräten, liegt im Sync). */
+  const RL = () => cfg().reload !== false;
+  function setReload(on) { return save(Object.assign(clone(cfg()), { id: 'cfg', t: 'cfg', reload: !!on })); }
 
   async function save(...recs) {
     const now = Date.now();
@@ -785,6 +829,282 @@
     (() => { try { return JSON.parse(localStorage.getItem('sb_ui') || '{}'); } catch (e) { return {}; } })()
   );
   const saveUI = () => { try { localStorage.setItem('sb_ui', JSON.stringify(UI)); } catch (e) { /* ohne Speicher weiter */ } };
+
+  /* ================= Tresor: Verschlüsselung und Sperre =================
+     Alle Einträge liegen mit AES-256-GCM verschlüsselt im Gerätespeicher. Der Datenschlüssel ist zufällig und
+     liegt nur mit dem Passwort verschlüsselt vor (PBKDF2-SHA256, 600 000 Runden, zufälliges Salz).
+     Im Speicher hält die App nur den nicht exportierbaren Schlüssel, solange sie entsperrt ist.
+     Die Sync-Datei ist mit demselben Datenschlüssel verschlüsselt und trägt den passwortgeschützten Schlüssel mit,
+     damit ein zweites Gerät sie mit dem Passwort öffnen kann. Ohne Passwort ist nichts lesbar, auch nicht für uns. */
+  const Vault = { key: null, info: null, hold: 0 };
+  const VAULT_ITER = 600000;
+  const PW_MIN = 10;
+  const enc8 = (s) => new TextEncoder().encode(s);
+  const dec8 = (b) => new TextDecoder().decode(b);
+  const rnd = (n) => crypto.getRandomValues(new Uint8Array(n));
+  function b64(buf) {
+    const u = buf instanceof Uint8Array ? buf : new Uint8Array(buf);
+    let s = '';
+    for (let i = 0; i < u.length; i += 0x8000) s += String.fromCharCode.apply(null, u.subarray(i, i + 0x8000));
+    return btoa(s);
+  }
+  function unb64(s) {
+    const bin = atob(String(s || ''));
+    const u = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) u[i] = bin.charCodeAt(i);
+    return u;
+  }
+  async function kdf(pw, salt, iter) {
+    const base = await crypto.subtle.importKey('raw', enc8(String(pw).normalize('NFC')), 'PBKDF2', false, ['deriveKey']);
+    return crypto.subtle.deriveKey({ name: 'PBKDF2', hash: 'SHA-256', salt, iterations: iter }, base, { name: 'AES-GCM', length: 256 }, false, ['encrypt', 'decrypt']);
+  }
+  const aesKey = (raw) => crypto.subtle.importKey('raw', raw, { name: 'AES-GCM' }, false, ['encrypt', 'decrypt']);
+  async function wrapRaw(raw, pw, kid) {
+    const salt = rnd(16), iv = rnd(12), kek = await kdf(pw, salt, VAULT_ITER);
+    const wk = await crypto.subtle.encrypt({ name: 'AES-GCM', iv, additionalData: enc8('sb-vault-v1') }, kek, raw);
+    return { v: 1, alg: 'AES-256-GCM', kdf: 'PBKDF2-SHA256', iter: VAULT_ITER, salt: b64(salt), iv: b64(iv), wk: b64(wk), kid };
+  }
+  /* Liefert die 32 Schlüsselbytes oder wirft bei falschem Passwort. */
+  async function unwrapRaw(info, pw) {
+    if (!info || info.v !== 1 || info.kdf !== 'PBKDF2-SHA256') throw new Error('Unbekanntes Schlüsselformat');
+    const kek = await kdf(pw, unb64(info.salt), Math.max(100000, +info.iter || VAULT_ITER));
+    try { return new Uint8Array(await crypto.subtle.decrypt({ name: 'AES-GCM', iv: unb64(info.iv), additionalData: enc8('sb-vault-v1') }, kek, unb64(info.wk))); }
+    catch (e) { throw new Error('Falsches Passwort'); }
+  }
+  async function vaultCreate(pw) {
+    const raw = rnd(32);
+    const info = await wrapRaw(raw, pw, b64(rnd(9)));
+    const key = await aesKey(raw);
+    raw.fill(0);
+    return { info, key };
+  }
+  async function vaultOpen(info, pw) {
+    const raw = await unwrapRaw(info, pw);
+    const key = await aesKey(raw);
+    raw.fill(0);
+    return key;
+  }
+  async function vaultRewrap(info, oldPw, newPw) {
+    const raw = await unwrapRaw(info, oldPw);
+    const out = await wrapRaw(raw, newPw, info.kid);
+    raw.fill(0);
+    return out;
+  }
+  /* Ein Eintrag: Kennung bleibt lesbar (zufällig), alles andere ist verschlüsselt und an die Kennung gebunden. */
+  async function encRec(r) {
+    const iv = rnd(12);
+    const ct = await crypto.subtle.encrypt({ name: 'AES-GCM', iv, additionalData: enc8('rec:' + r.id) }, Vault.key, enc8(JSON.stringify(r)));
+    return { id: r.id, iv, ct };
+  }
+  async function decRec(row, key) {
+    if (!row || !row.ct) return row;
+    const pt = await crypto.subtle.decrypt({ name: 'AES-GCM', iv: row.iv instanceof Uint8Array ? row.iv : new Uint8Array(row.iv), additionalData: enc8('rec:' + row.id) }, key || Vault.key, row.ct);
+    return JSON.parse(dec8(pt));
+  }
+  const isEncRow = (row) => !!(row && row.ct);
+  /* Sync-Datei */
+  async function encFile(payload) {
+    const iv = rnd(12);
+    const ct = await crypto.subtle.encrypt({ name: 'AES-GCM', iv, additionalData: enc8('sb-sync-v4') }, Vault.key, enc8(JSON.stringify(payload)));
+    return JSON.stringify({ app: 'schuetzenbuch', v: 4, enc: Vault.info, exported: payload.exported, iv: b64(iv), data: b64(ct) });
+  }
+  async function decFile(d, key) {
+    const pt = await crypto.subtle.decrypt({ name: 'AES-GCM', iv: unb64(d.iv), additionalData: enc8('sb-sync-v4') }, key, unb64(d.data));
+    return dec8(pt);
+  }
+  const parseMaybe = (text) => { try { return JSON.parse(String(text || '').replace(/^﻿/, '').trim()); } catch (e) { return null; } };
+  /* Entschlüsselt eine Sync-Datei; fragt nach dem Passwort, wenn sie von einem anderen Schlüssel stammt. */
+  async function openSyncText(text) {
+    const d = parseMaybe(text);
+    if (!d || !d.enc || !d.data) return text;
+    if (Vault.key && Vault.info && d.enc.kid === Vault.info.kid) return decFile(d, Vault.key);
+    const pw = await askPassword('Passwort der Sync-Datei', 'Diese Datei wurde mit einem anderen Schlüssel gesichert. Gib das Passwort ein, mit dem sie erstellt wurde.');
+    if (pw == null) throw new Error('Abgebrochen');
+    const key = await vaultOpen(d.enc, pw);
+    const text2 = await decFile(d, key);
+    /* Angebot: den Schlüssel der Datei übernehmen, damit beide Geräte ohne Nachfrage synchronisieren. */
+    if (Vault.key && (await confirmDlg({ title: 'Schlüssel übernehmen?', msg: 'Dann öffnen beide Geräte die Sync-Datei ohne Nachfrage. Dieses Gerät entsperrst du danach mit dem Passwort, das du gerade eingegeben hast.', ok: 'Übernehmen', cancel: 'Nein' }))) {
+      await Store.rekey(Array.from(M.values()), key, d.enc);
+      toast('Schlüssel übernommen');
+    }
+    return text2;
+  }
+
+  /* ---------- Sperre ---------- */
+  function lockScreenEl(html) {
+    const w = document.createElement('div');
+    w.className = 'lock';
+    w.innerHTML = '<div class="lock-body">' + html + '</div>';
+    document.body.appendChild(w);
+    requestAnimationFrame(() => w.classList.add('on'));
+    return w;
+  }
+  const pwField = (k, label, ac, ph) => '<label class="lock-f"><span>' + esc(label) + '</span><input type="password" data-p="' + k + '" autocomplete="' + ac + '" autocapitalize="off" spellcheck="false" placeholder="' + esc(ph || '') + '"></label>';
+  function pwHint(pw) {
+    const s = String(pw || '');
+    if (!s) return '';
+    if (s.length < PW_MIN) return 'Mindestens ' + PW_MIN + ' Zeichen.';
+    const kinds = [/[a-zäöüß]/, /[A-ZÄÖÜ]/, /[0-9]/, /[^A-Za-z0-9äöüÄÖÜß]/].filter((r) => r.test(s)).length;
+    return s.length >= 16 || (s.length >= 12 && kinds >= 3) ? 'Stark.' : 'Geht, länger ist besser: ein Satz aus vier, fünf Wörtern.';
+  }
+  /* Erster Start oder Update: Passwort festlegen oder mit verschlüsselter Sync-Datei einrichten. */
+  function setupScreen(hasData) {
+    return new Promise((resolve) => {
+      const w = lockScreenEl(
+        '<div class="lock-ico">' + I.shield + '</div><h2>Daten schützen</h2>' +
+        '<p>Seriennummern, WBK-Daten und Fotos verschlüsselt die App mit deinem Passwort. Ohne Passwort kann niemand sie lesen, auch nicht in der Sync-Datei.</p>' +
+        (hasData ? '<p><b>Deine vorhandenen Einträge werden dabei verschlüsselt.</b></p>' : '') +
+        '<form data-setup novalidate><input type="text" name="username" value="Schützenbuch" autocomplete="username" hidden>' +
+        pwField('a', 'Passwort', 'new-password', 'mindestens ' + PW_MIN + ' Zeichen') + '<p class="lock-hint" data-hint></p>' + pwField('b', 'Wiederholen', 'new-password') +
+        '<label class="lock-chk"><input type="checkbox" data-ok><span>Ich habe mir das Passwort notiert. Ohne Passwort sind die Daten verloren, es gibt keine Hintertür.</span></label>' +
+        '<p class="lock-err" data-err></p><button type="submit" class="btn">Verschlüsseln und starten</button></form>' +
+        (hasData ? '' : '<button type="button" class="btn tint lock-alt" data-from>Mit Sync-Datei einrichten</button>'));
+      const err = (m) => { w.querySelector('[data-err]').textContent = m || ''; };
+      w.querySelector('[data-p="a"]').addEventListener('input', (ev) => { w.querySelector('[data-hint]').textContent = pwHint(ev.target.value); });
+      w.querySelector('[data-setup]').addEventListener('submit', async (ev) => {
+        ev.preventDefault();
+        const a = w.querySelector('[data-p="a"]').value, b = w.querySelector('[data-p="b"]').value;
+        if (a.length < PW_MIN) return err('Das Passwort braucht mindestens ' + PW_MIN + ' Zeichen.');
+        if (a !== b) return err('Die beiden Passwörter sind nicht gleich.');
+        if (!w.querySelector('[data-ok]').checked) return err('Bitte bestätige, dass du dir das Passwort notiert hast.');
+        err(''); busyBtn(w, true, 'Verschlüssele …');
+        try {
+          const v = await vaultCreate(a);
+          Vault.key = v.key; Vault.info = v.info;
+          await Store.saveVault(v.info);
+          closeLock(w); resolve({ created: true });
+        } catch (e) { console.error(e); busyBtn(w, false); err('Das hat nicht geklappt: ' + (e.message || e)); }
+      });
+      const from = w.querySelector('[data-from]');
+      if (from) from.addEventListener('click', () => {
+        holdLock();
+        const inp = document.createElement('input');
+        inp.type = 'file'; inp.hidden = true;
+        document.body.appendChild(inp);
+        inp.addEventListener('change', async () => {
+          const f = inp.files && inp.files[0];
+          inp.remove();
+          if (!f) return;
+          const d = parseMaybe(await f.text());
+          if (!d || d.app !== 'schuetzenbuch' || !d.enc) { err('Das ist keine verschlüsselte Schützenbuch-Sync-Datei.'); return; }
+          const pw = await askPassword('Passwort der Sync-Datei', 'Das Passwort, mit dem du auf dem anderen Gerät verschlüsselt hast. Es gilt danach auch hier.');
+          if (pw == null) return;
+          busyBtn(w, true, 'Öffne …');
+          try {
+            const key = await vaultOpen(d.enc, pw);
+            const inner = await decFile(d, key);
+            Vault.key = key; Vault.info = d.enc;
+            await Store.saveVault(d.enc);
+            closeLock(w); resolve({ adopted: inner });
+          } catch (e) { busyBtn(w, false); err(e.message === 'Falsches Passwort' ? 'Falsches Passwort.' : 'Die Datei ließ sich nicht öffnen.'); }
+        });
+        inp.click();
+      });
+    });
+  }
+  function busyBtn(w, on, label) {
+    const b = w.querySelector('button[type="submit"]');
+    if (!b) return;
+    if (on) { b.dataset.l = b.textContent; b.textContent = label; b.disabled = true; } else { b.textContent = b.dataset.l || b.textContent; b.disabled = false; }
+  }
+  function closeLock(w) { w.classList.remove('on'); setTimeout(() => w.remove(), 220); }
+  /* Entsperren beim Start. Nach mehreren Fehlversuchen wartet die App immer länger. */
+  function unlockScreen(info) {
+    return new Promise((resolve) => {
+      const w = lockScreenEl(
+        '<div class="lock-ico">' + I.lock + '</div><h2>Gesperrt</h2><p>Gib dein Passwort ein, um das Schützenbuch zu öffnen.</p>' +
+        '<form data-unlock novalidate><input type="text" name="username" value="Schützenbuch" autocomplete="username" hidden>' + pwField('a', 'Passwort', 'current-password') +
+        '<p class="lock-err" data-err></p><button type="submit" class="btn">Entsperren</button></form>' +
+        '<button type="button" class="lock-link" data-forgot>Passwort vergessen?</button>');
+      const inp = w.querySelector('[data-p="a"]'), err = (m) => { w.querySelector('[data-err]').textContent = m || ''; };
+      setTimeout(() => { try { inp.focus(); } catch (e) { /* egal */ } }, 300);
+      let fails = +(sessionStorage.getItem('sb_fail') || 0), waitUntil = +(sessionStorage.getItem('sb_wait') || 0);
+      w.querySelector('[data-unlock]').addEventListener('submit', async (ev) => {
+        ev.preventDefault();
+        const left = Math.ceil((waitUntil - Date.now()) / 1000);
+        if (left > 0) return err('Zu viele Fehlversuche. Bitte ' + left + ' s warten.');
+        busyBtn(w, true, 'Prüfe …'); err('');
+        try {
+          Vault.key = await vaultOpen(info, inp.value);
+          Vault.info = info;
+          sessionStorage.removeItem('sb_fail'); sessionStorage.removeItem('sb_wait');
+          inp.value = '';
+          closeLock(w); resolve();
+        } catch (e) {
+          busyBtn(w, false); inp.value = ''; fails++;
+          if (fails >= 5) { waitUntil = Date.now() + Math.min(300, 15 * Math.pow(2, fails - 5)) * 1000; sessionStorage.setItem('sb_wait', String(waitUntil)); }
+          sessionStorage.setItem('sb_fail', String(fails));
+          err(e.message === 'Falsches Passwort' ? 'Falsches Passwort.' + (fails >= 3 ? ' (' + fails + ' Fehlversuche)' : '') : 'Entsperren fehlgeschlagen: ' + (e.message || e));
+        }
+      });
+      w.querySelector('[data-forgot]').addEventListener('click', async () => {
+        const v = await confirmDlg({ title: 'Passwort vergessen?', msg: 'Ohne Passwort lassen sich die Daten nicht entschlüsseln, auch nicht von uns. Du kannst nur alles auf diesem Gerät löschen und neu beginnen. Eine verschlüsselte Sync-Datei öffnest du danach nur mit ihrem Passwort.\n\nZum Löschen LÖSCHEN eingeben.', input: 'LÖSCHEN', ok: 'Alles löschen', danger: true });
+        if (v == null || String(v).toUpperCase() !== 'LÖSCHEN') return;
+        await wipeDevice();
+        location.reload();
+      });
+    });
+  }
+  /* Passwort-Abfrage als Dialog (Sync-Datei eines anderen Schlüssels). */
+  const askPassword = (title, msg) => confirmDlg({ title, msg, input: 'Passwort', pw: true, ok: 'Öffnen' });
+  async function wipeDevice() {
+    try { if (Store.db) Store.db.close(); } catch (e) { /* weiter */ }
+    await new Promise((res) => { try { const r = indexedDB.deleteDatabase('schuetzenbuch'); r.onsuccess = r.onerror = r.onblocked = () => res(); } catch (e) { res(); } });
+    ['sb_rec', 'sb_meta', 'sb_vault'].forEach((k) => { try { localStorage.removeItem(k); } catch (e) { /* weiter */ } });
+  }
+
+  /* ---------- Automatisch sperren und Sichtschutz ---------- */
+  const LOCK_OPTS = [[0, 'Sofort'], [60, 'Nach 1 Minute'], [300, 'Nach 5 Minuten'], [900, 'Nach 15 Minuten']];
+  const lockAfter = () => (META.lockAfter == null ? 60 : +META.lockAfter);
+  /* Beim Öffnen von Kamera, Mediathek oder Teilen kurz nicht sperren. */
+  function holdLock() { Vault.hold = Date.now() + 10 * 60 * 1000; }
+  function lockNow() {
+    document.documentElement.classList.add('veiled');
+    try { closeAllSheets(); } catch (e) { /* weiter */ }
+    const v = $('#view'); if (v) v.innerHTML = '';
+    Vault.key = null;
+    M.clear();
+    location.reload();
+  }
+  function initAutoLock() {
+    let hiddenAt = 0, lastAct = Date.now();
+    const veil = (on) => document.documentElement.classList.toggle('veiled', on);
+    document.addEventListener('visibilitychange', () => {
+      if (!Vault.key) return;
+      if (document.visibilityState === 'hidden') { hiddenAt = Date.now(); veil(true); return; }
+      const away = hiddenAt ? Date.now() - hiddenAt : 0, held = Vault.hold > Date.now();
+      hiddenAt = 0; Vault.hold = 0;
+      if (!held && away >= lockAfter() * 1000 && away > 0) { lockNow(); return; }
+      veil(false);
+      lastAct = Date.now();
+    });
+    window.addEventListener('pagehide', () => { if (Vault.key) veil(true); });
+    window.addEventListener('pageshow', () => { if (Vault.key && document.visibilityState === 'visible') veil(false); });
+    ['pointerdown', 'keydown', 'scroll', 'touchstart'].forEach((t) => document.addEventListener(t, () => { lastAct = Date.now(); }, { passive: true, capture: true }));
+    /* Programmgesteuerte Dateiauswahl zählt als Halten */
+    document.addEventListener('click', (ev) => { const t = ev.target; if (t && t.matches && t.matches('input[type="file"]')) holdLock(); }, true);
+    /* Ohne Bedienung sperrt die App nach 10 Minuten, auch wenn sie offen bleibt */
+    setInterval(() => { if (Vault.key && document.visibilityState === 'visible' && Date.now() - lastAct > 10 * 60 * 1000) lockNow(); }, 15000);
+  }
+  /* Passwort ändern (in den Einstellungen) */
+  function changePasswordForm() {
+    openForm({
+      title: 'Passwort ändern',
+      saveLabel: 'Ändern',
+      sections: [{ fields: [{ k: 'old', l: 'Bisheriges Passwort', req: 1 }, { k: 'n1', l: 'Neues Passwort', req: 1, hint: 'Mindestens ' + PW_MIN + ' Zeichen. Am besten ein Satz aus vier, fünf Wörtern.' }, { k: 'n2', l: 'Neues Passwort wiederholen', req: 1 }], foot: 'Ältere Sync-Dateien bleiben mit dem alten Passwort lesbar. Sichere danach neu und lösche die alten Dateien.' }],
+      mount(root) { ['old', 'n1', 'n2'].forEach((k) => { const i = root.querySelector('[data-k="' + k + '"]'); if (i) { i.type = 'password'; i.autocomplete = k === 'old' ? 'current-password' : 'new-password'; i.autocapitalize = 'off'; } }); },
+      async onSave(v) {
+        if (String(v.n1).length < PW_MIN) { toast('Das neue Passwort braucht mindestens ' + PW_MIN + ' Zeichen.'); return false; }
+        if (v.n1 !== v.n2) { toast('Die neuen Passwörter sind nicht gleich.'); return false; }
+        try {
+          const info = await vaultRewrap(Vault.info, v.old, v.n1);
+          Vault.info = info;
+          await Store.saveVault(info);
+          toast('Passwort geändert. Bitte neu sichern.');
+        } catch (e) { toast(e.message === 'Falsches Passwort' ? 'Das bisherige Passwort stimmt nicht.' : 'Ändern fehlgeschlagen'); return false; }
+      }
+    });
+  }
 
   /* ================= Berechnungen ================= */
   const sesGuns = (s) => (Array.isArray(s.guns) ? s.guns : []).filter((x) => x && (x.gid || +x.rounds));
@@ -1971,7 +2291,7 @@
       w.className = 'alert-wrap';
       w.innerHTML = '<div class="alert" role="alertdialog" aria-modal="true" aria-label="' + esc(o.title) + '"><div class="alert-bd"><h4>' + esc(o.title) + '</h4>' +
         (o.msg ? '<p>' + esc(o.msg) + '</p>' : '') +
-        (o.input ? '<input type="text" autocomplete="off" autocapitalize="characters" placeholder="' + esc(o.input) + '">' : '') +
+        (o.input ? (o.pw ? '<input type="password" autocomplete="current-password" autocapitalize="off" spellcheck="false" placeholder="' + esc(o.input) + '">' : '<input type="text" autocomplete="off" autocapitalize="characters" placeholder="' + esc(o.input) + '">') : '') +
         '</div><div class="alert-acts">' + (o.cancel === false ? '' : '<button type="button" data-r="0">' + esc(o.cancel || 'Abbrechen') + '</button>') +
         '<button type="button" data-r="1" class="' + (o.danger ? 'danger' : 'b') + '">' + esc(o.ok || 'OK') + '</button></div></div>';
       document.body.appendChild(w);
@@ -1981,7 +2301,7 @@
       w.addEventListener('click', (ev) => {
         const b = ev.target.closest('[data-r]');
         if (!b) return;
-        if (b.dataset.r === '1') { if (o.onOk) o.onOk(); done(o.input ? w.querySelector('input').value.trim() : true); }
+        if (b.dataset.r === '1') { if (o.onOk) o.onOk(); done(o.input ? (o.pw ? w.querySelector('input').value : w.querySelector('input').value.trim()) : true); }
         else done(o.input ? null : false);
       });
       ALERT = () => done(o.input ? null : false);
@@ -2031,7 +2351,7 @@
       mode = -1;
       if (wide() || ev.touches.length !== 1 || SHEETS[SHEETS.length - 1] !== entry) return;
       const t = ev.target;
-      if (t.closest && t.closest('input,textarea,select,.hscroll,.backdrop')) return;
+      if (t.closest && t.closest('input,textarea,select,.hscroll,.backdrop,.tgt-stage,.tgt-zoomwrap')) return;
       if (!t.closest('.sheet-hd') && body.scrollTop > 0) return;
       y0 = ev.touches[0].clientY; x0 = ev.touches[0].clientX; t0 = Date.now(); dy = 0; mode = 1;
     }, { passive: true });
@@ -2117,7 +2437,7 @@
       ctl = '<input id="' + id + '" data-k="' + f.k + '" type="text" autocomplete="off" autocapitalize="sentences" value="' + esc(val) + '" placeholder="' + esc(f.ph || '') + '">' + (f.btn ? '<button type="button" class="in-btn" data-inbtn="' + esc(f.k) + '">' + esc(f.btn) + '</button>' : '');
     }
     const chips = f.chips && f.chips.length ? '<div class="chips">' + f.chips.map((c) => '<button type="button" class="chip-btn" data-fill="' + esc(f.k) + '" data-val="' + esc(c) + '">' + esc(c) + '</button>').join('') + '</div>' : '';
-    return '<div class="fld" data-f="' + f.k + '">' + (f.type === 'seg' ? '<label>' : '<label for="' + id + '">') + esc(f.l) + (f.req ? '<i class="req">*</i>' : '') + '</label><div class="ctl">' + ctl + '</div>' + (f.hint ? '<p class="hint">' + esc(f.hint) + '</p>' : '') + chips + '</div>';
+    return '<div class="fld" data-f="' + f.k + '"' + (f.hide ? ' hidden' : '') + '>' + (f.type === 'seg' ? '<label>' : '<label for="' + id + '">') + esc(f.l) + (f.req ? '<i class="req">*</i>' : '') + '</label><div class="ctl">' + ctl + '</div>' + (f.hint ? '<p class="hint">' + esc(f.hint) + '</p>' : '') + chips + '</div>';
   }
   /* Liest alle Felder mit data-k unter root aus. Liefert {out, bad}. */
   function collectFields(root, fields) {
@@ -2289,18 +2609,21 @@
   /* ================= Ansichten ================= */
   const TABS = ['start', 'training', 'waffen', 'lager', 'laden'];
   const TITLES = { start: 'Schützenbuch', training: 'Training', waffen: 'Waffen', lager: 'Lager', laden: 'Wiederladen' };
-  const curTab = () => { const h = location.hash.slice(1); return TABS.indexOf(h) >= 0 ? h : 'start'; };
+  const curTab = () => { const h = location.hash.slice(1); return TABS.indexOf(h) >= 0 && !(h === 'laden' && !RL()) ? h : 'start'; };
 
   const HDR = {
-    start: () => hbtn('history', I.clock, 'Verlauf') + hbtn('settings', I.gear, 'Einstellungen und Sync'),
-    training: () => hbtn('search', I.search, 'Suchen') + (UI.trainSeg === 'groups' ? hbtn('newGrp', I.plus, 'Neues Trefferbild', true) : hbtn('newSes', I.plus, 'Neuer Termin', true)),
+    start: () => hbtn('lockNow', I.lock, 'Sperren') + hbtn('history', I.clock, 'Verlauf') + hbtn('settings', I.gear, 'Einstellungen und Sync'),
+    training: () => hbtn('search', I.search, 'Suchen') + (UI.trainSeg === 'lib' ? hbtn('tlNew', I.plus, 'Neu in der Bibliothek', true) : UI.trainSeg === 'groups' ? hbtn('tgtNew', I.plus, 'Scheibe auswerten', true) : hbtn('newSes', I.plus, 'Neuer Termin', true)),
     waffen: () => hbtn('search', I.search, 'Suchen') + (UI.waffenSeg === 'kits' ? hbtn('newKit', I.plus, 'Neue Ausstattung', true) : hbtn('newGun', I.plus, 'Neue Waffe', true)),
-    lager: () => hbtn('search', I.search, 'Suchen') + (UI.lagerSeg === 'comp' ? hbtn('newComp', I.plus, 'Neue Komponente', true) : hbtn('newAmmo', I.plus, 'Neue Munitionssorte', true)),
+    lager: () => hbtn('search', I.search, 'Suchen') + (UI.lagerSeg === 'comp' ? hbtn('newComp', I.plus, 'Neue Komponente', true) : UI.lagerSeg === 'chrono' ? hbtn('newChr', I.plus, 'Neue Chrono-Messung', true) : hbtn('newAmmo', I.plus, 'Neue Munitionssorte', true)),
     laden: () => hbtn('search', I.search, 'Suchen') + (UI.ladenSeg === 'chrono' ? hbtn('newChr', I.plus, 'Neue Chrono-Messung', true) : UI.ladenSeg === 'brass' ? hbtn('newBrass', I.plus, 'Neue Hülsen-Charge', true) : UI.ladenSeg === 'calc' ? hbtn('newCalc', I.plus, 'Neue Rechnung', true) : hbtn('newLoad', I.plus, 'Neue Ladung', true))
   };
 
   function renderView() {
     const tab = curTab();
+    document.documentElement.classList.toggle('no-reload', !RL());
+    if (!RL() && UI.lagerSeg === 'comp') UI.lagerSeg = 'ammo';
+    if (RL() && UI.lagerSeg === 'chrono') UI.lagerSeg = 'ammo';
     $('#title').textContent = TITLES[tab];
     $('#hdr-actions').innerHTML = HDR[tab]();
     $('#view').innerHTML = VIEW[tab]();
@@ -2352,7 +2675,7 @@
       '<button type="button" class="btn" data-act="newSes">' + I.plus + ' Termin eintragen</button>' +
       '<div class="quick"><button type="button" data-act="maintPick">' + I.wrench + '<span>Wartung</span></button><button type="button" data-act="newGrp">' + I.target + '<span>Trefferbild</span></button><button type="button" data-act="newChr">' + I.gauge + '<span>Chrono</span></button><button type="button" data-act="analytics">' + I.chart + '<span>Auswertung</span></button></div>' +
       '</div></div><div class="wrap">' +
-      '<button type="button" class="search search-btn" data-act="search"><span>' + I.search + '</span><em>Suchen in Waffen, Munition, Ladungen …</em></button>';
+      '<button type="button" class="search search-btn" data-act="search"><span>' + I.search + '</span><em>Suchen in Waffen, Munition' + (RL() ? ', Ladungen' : ', Terminen') + ' …</em></button>';
 
     if ((IS_IOS || IS_ANDROID) && !STANDALONE && !UI.hideInstall) {
       const how = IS_IOS ? 'In Safari unten auf Teilen tippen, dann „Zum Home-Bildschirm“.' : window.__bip ? 'Ein Tipp genügt, Chrome legt das Symbol auf den Startbildschirm.' : 'In Chrome oben rechts auf ⋮ tippen, dann „App installieren“ oder „Zum Startbildschirm hinzufügen“.';
@@ -2417,8 +2740,8 @@
 
   /* ---------- Training ---------- */
   VIEW.training = () => {
-    let h = '<div class="band"><div class="wrap">' + segHTML('trainSeg', [['list', 'Termine'], ['perf', 'Leistung'], ['groups', 'Trefferbilder'], ['nw', 'Nachweis']], 'fit') + '</div></div><div class="wrap">';
-    h += UI.trainSeg === 'nw' ? nachweisView() : UI.trainSeg === 'groups' ? groupsView() : UI.trainSeg === 'perf' ? perfView() : trainList();
+    let h = '<div class="band"><div class="wrap">' + segHTML('trainSeg', [['list', 'Termine'], ['perf', 'Leistung'], ['groups', 'Scheiben'], ['nw', 'Nachweis'], ['lib', 'Bibliothek']], 'fit s5') + '</div></div><div class="wrap">';
+    h += UI.trainSeg === 'lib' ? libView() : UI.trainSeg === 'nw' ? nachweisView() : UI.trainSeg === 'groups' ? groupsView() : UI.trainSeg === 'perf' ? perfView() : trainList();
     return h + '</div>';
   };
   function trainList() {
@@ -2456,15 +2779,16 @@
   }
   function groupsView() {
     const gs = live('grp').sort(byDateDesc);
-    if (!gs.length) return '<div style="margin-top:16px">' + emptyHTML(I.target, 'Noch keine Trefferbilder', 'Fotografiere deine Scheibe und trag Entfernung und Streukreis ein. Die App rechnet MOA und mrad aus und vergleicht Munition und Ladungen.', '<button type="button" class="btn" data-act="newGrp">' + I.camera + ' Trefferbild eintragen</button>') + '</div>';
-    let h = '';
+    const tg = tgtSectionHTML();
+    if (!gs.length) return tg + sec('Streukreis') + '<div class="card c-sec" style="font-size:15px">Für Präzision: Entfernung und Streukreis eintragen. Die App rechnet MOA und mrad aus und vergleicht Munition und Ladungen.</div><div class="btns one"><button type="button" class="btn tint" data-act="newGrp">' + I.target + ' Streukreis eintragen</button></div>';
+    let h = tg;
     const best = new Map();
     gs.forEach((g) => { const st = grpStats(g); if (!st) return; const key = g.aid || g.lid || ''; if (!key) return; const e = best.get(key) || { n: 0, s: 0, key }; e.n++; e.s += st.moa; best.set(key, e); });
     if (best.size > 1) {
       const rows = Array.from(best.values()).map((e) => ({ name: G(e.key) ? (G(e.key).t === 'load' ? loadName(G(e.key)) : G(e.key).name) : 'Gelöscht', avg: e.s / e.n, n: e.n })).sort((a, b) => a.avg - b.avg);
       h += sec('Präzision je Munition') + '<div class="group">' + rows.map((r, i) => '<div class="row"><span class="ico ' + (i === 0 ? 'ok' : '') + '">' + I.target + '</span><div class="main"><div class="t">' + esc(r.name) + '</div><div class="s">' + plural(r.n, 'Trefferbild', 'Trefferbilder') + '</div></div><div class="end"><div class="v">' + nfx(r.avg, 2) + '</div><div class="vs">Ø MOA</div></div></div>').join('') + '</div>';
     }
-    h += sec('Alle Trefferbilder') + '<div class="group">' + gs.map(grpRow).join('') + '</div>';
+    h += sec('Streukreis', '<button type="button" class="link" data-act="newGrp">Eintragen</button>') + '<div class="group">' + gs.map(grpRow).join('') + '</div>';
     return h;
   }
 
@@ -2521,8 +2845,9 @@
 
   /* ---------- Lager ---------- */
   VIEW.lager = () => {
-    let h = '<div class="band"><div class="wrap">' + segHTML('lagerSeg', [['ammo', 'Munition'], ['comp', 'Komponenten']]) + '</div></div><div class="wrap">';
-    h += UI.lagerSeg === 'comp' ? compView() : ammoView();
+    /* Ohne Wiederladen: statt Komponenten die Chrono-Messungen (Power Factor der Fabrikmunition) */
+    let h = '<div class="band"><div class="wrap">' + segHTML('lagerSeg', RL() ? [['ammo', 'Munition'], ['comp', 'Komponenten']] : [['ammo', 'Munition'], ['chrono', 'Chrono']]) + '</div></div><div class="wrap">';
+    h += UI.lagerSeg === 'comp' ? compView() : UI.lagerSeg === 'chrono' ? chronoView() : ammoView();
     return h + '</div>';
   };
   function ammoView() {
@@ -2602,7 +2927,7 @@
   }
   const dueSet = () => new Set(dueList().map((d) => d.key));
 
-  function sesForm(s) {
+  function sesForm(s, preset) {
     const isNew = !s;
     const last = live('ses').sort(bySesDesc)[0];
     const guns = live('gun');
@@ -2614,6 +2939,8 @@
       else if (guns.length) { const g = guns.sort(byName)[0]; rows = [{ gid: g.id, aid: lastAmmoFor(g.id), rounds: null, mid: '', mal: {} }]; }
     }
     if (!rows.length) rows = [{ gid: '', aid: '', rounds: null, mid: '', mal: {} }];
+    /* Aus der Trainingsbibliothek: Ablauf als Notiz, geplante Schusszahl als Vorschlag */
+    if (isNew && preset) { if (preset.notes) base.notes = preset.notes; if (preset.rounds && rows[0]) rows[0].rounds = preset.rounds; }
     const rowHTML = (r) => {
       const mal = r.mal || {};
       const mc = sum(MAL, (m) => +mal[m[0]] || 0);
@@ -2720,6 +3047,7 @@
         });
         if (bad) { const f = bad.querySelector('[data-rr]').closest('.fld'); f.classList.add('invalid'); f.scrollIntoView({ block: 'center', behavior: 'smooth' }); toast('Schuss muss eine ganze Zahl sein'); return false; }
         const rec = Object.assign(isNew ? { t: 'ses', runs: [] } : clone(s), { date: v.date, kind: v.kind || 'Training', disc: v.disc, place: v.place, score: v.score, fee: v.fee || null, notes: v.notes, guns: out });
+        if (isNew && preset && preset.plan) rec.plan = preset.plan;
         const before = isNew ? dueSet() : null;
         save(rec).then(() => {
           if (!isNew) { toast('Termin aktualisiert'); return; }
@@ -2755,11 +3083,15 @@
             return '<div class="row"><div class="main"><div class="t">' + esc(g ? g.name : x.gid ? 'Gelöschte Waffe' : 'Ohne Waffe') + '</div><div class="s wrap-t">' + esc([a ? a.name : x.aid ? 'Gelöschte Munition' : 'Keine Munition gewählt', m ? 'Magazin-Set: ' + m.name : ''].filter(Boolean).join(' · ')) + '</div>' + (mc ? '<div class="s wrap-t c-warn">' + esc(malTxt) + '</div>' : '') + '</div><div class="end"><div class="v">' + n0(x.rounds) + '</div><div class="vs">Schuss</div></div></div>';
           }).join('') + '</div>';
         }
+        const pl = s.plan ? tlPlan(s.plan) : null;
+        if (pl) h += sec('Trainingsplan') + '<div class="group">' + tlPlanRow(pl) + '</div>';
         if (s.notes) h += sec('Notizen') + '<div class="card" style="white-space:pre-wrap;font-size:16px">' + esc(s.notes) + '</div>';
         const gs = live('grp').filter((g) => g.sid === id).sort(byDateDesc);
-        h += sec('Trefferbilder', gs.length ? '<span class="meta">' + gs.length + '</span>' : '');
+        const tg = live('tgt').filter((t) => t.sid === id).sort(byDateDesc);
+        h += sec('Trefferbilder', gs.length + tg.length ? '<span class="meta">' + (gs.length + tg.length) + '</span>' : '');
         h += gs.length ? '<div class="group">' + gs.map(grpRow).join('') + '</div>' : '';
-        h += '<div class="btns one"><button type="button" class="btn tint" data-act="newGrpFor:' + esc(id) + '">' + I.target + ' Trefferbild hinzufügen</button></div>';
+        if (tg.length) h += '<div class="group" style="margin-top:' + (gs.length ? 10 : 0) + 'px">' + tg.map(tgtRow).join('') + '</div>';
+        h += '<div class="btns"><button type="button" class="btn tint" data-act="tgtNewFor:' + esc(id) + '">' + I.camera + ' Scheibe auswerten</button><button type="button" class="btn tint" data-act="newGrpFor:' + esc(id) + '">' + I.target + ' Streukreis</button></div>';
         h += sec('Timer', runs.length ? '<span class="meta">' + plural(runs.length, 'Lauf', 'Läufe') + '</span>' : '');
         h += runs.length ? '<div class="runs">' + runs.map((r, i) => runHTML(r, i, id)).join('') + '</div>' : '<div class="card c-sec" style="font-size:15px">Noch keine Zeiten. Lade den CSV-Export aus der Drills-App oder tippe die Zeiten ein.</div>';
         h += '<div class="btns"><button type="button" class="btn tint" data-act="timerImport:' + esc(id) + '">' + I.doc + ' Timer-Export</button><button type="button" class="btn tint" data-act="manRun:' + esc(id) + '">' + I.timer + ' Eintippen</button></div>';
@@ -3111,7 +3443,7 @@
     openForm({
       title: isNew ? 'Trefferbild' : 'Trefferbild bearbeiten',
       sections: [
-        { fields: [{ k: 'date', l: 'Datum', type: 'date', req: 1 }, { k: 'gid', l: 'Waffe', type: 'select', opts: gunOpts(), missing: '– gelöschte Waffe –' }, { k: 'aid', l: 'Munition', type: 'select', opts: ammoOpts(), missing: '– gelöschte Munition –' }, { k: 'lid', l: 'oder Ladung', type: 'select', opts: loadOpts(), missing: '– gelöschte Ladung –' }] },
+        { fields: [{ k: 'date', l: 'Datum', type: 'date', req: 1 }, { k: 'gid', l: 'Waffe', type: 'select', opts: gunOpts(), missing: '– gelöschte Waffe –' }, { k: 'aid', l: 'Munition', type: 'select', opts: ammoOpts(), missing: '– gelöschte Munition –' }, { k: 'lid', l: 'oder Ladung', type: 'select', opts: loadOpts(), missing: '– gelöschte Ladung –', hide: !RL() && !base.lid }] },
         { h: 'Messung', fields: [{ k: 'dist', l: 'Entfernung', type: 'num', req: 1, min: 1, unit: 'm', chips: ['10', '25', '50', '100'] }, { k: 'shots', l: 'Schüsse in der Gruppe', type: 'int', min: 1 }, { k: 'size', l: 'Streukreis', type: 'num', req: 1, min: 0.1, unit: 'mm', hint: 'Größter Abstand zweier Treffermitten.' }] },
         { h: 'Foto der Scheibe', html: '<div class="fld">' + photoBtns('grp') + '<div data-thumbs></div></div>' },
         { fields: [{ k: 'note', l: 'Notiz', type: 'textarea', ph: 'Haltung, Wind, Auflage …' }] }
@@ -3479,6 +3811,1327 @@
         });
         return save(Object.assign(clone(cur), { runs })).then((rec) => pbAfterSave(rec, changed, before, v.all ? plural(runs.length, 'Lauf', 'Läufe') + ' benannt' : 'Lauf gespeichert'));
       }
+    });
+  }
+
+  /* ================= Scheibenauswertung per Foto =================
+     Zwei Scheiben, Maße in mm, Ursprung oben links der Wertungsfläche (IPSC) bzw. der Scheibe (BDS), y nach unten.
+     IPSC-Scheibe (IPSC Regeln, Anhang B2): Wertungsfläche 450 x 570 mm, achteckig, 5 mm Rand ohne Wertung.
+       A-Zone 150 x 325 mm, C-Zone 300 x 450 mm, Rest der Wertungsfläche D.
+       Ecken der A-Zone oben (y 170) sind in der Zeichnung nicht bemaßt und abgelesen.
+       Wertung Minor A 5 / C 3 / D 1, Major A 5 / C 4 / D 2, Miss −10. Berührt ein Loch die Linie, zählt der höhere Wert.
+     BDS-Kurzwaffenscheibe (BDS Sporthandbuch Z 9, 25 m Präzision): 550 x 550 mm, Innenzehn 25 mm, Zehn 50 mm,
+       Ringe 1–9 je 25 mm breit, Spiegel (Ringe 7–10) 200 mm; Ringe 9–10 weiß, 7–8 schwarz, 1–6 weiß.
+       Berührt das Geschoss den Trennkreis zum nächsthöheren Ring sichtbar, zählt der höhere Ring (A 9.02). */
+  const TGT_IPSC_OUT = [[150, 0], [300, 0], [450, 190], [450, 380], [300, 570], [150, 570], [0, 380], [0, 190]];
+  const TGT_IPSC_C = [[150, 0], [300, 0], [375, 190], [375, 335], [275, 450], [175, 450], [75, 335], [75, 190]];
+  const TGT_IPSC_A = [[200, 25], [250, 25], [300, 170], [300, 275], [250, 350], [200, 350], [150, 275], [150, 170]];
+  /* Außenkante der Pappe: Wertungsfläche um den 5-mm-Rand nach außen versetzt. */
+  function polyOffset(P, d) {
+    const n = P.length;
+    let cx = 0, cy = 0;
+    P.forEach((p) => { cx += p[0] / n; cy += p[1] / n; });
+    const lines = P.map((p, i) => {
+      const q = P[(i + 1) % n], dx = q[0] - p[0], dy = q[1] - p[1], L = Math.hypot(dx, dy);
+      let nx = dy / L, ny = -dx / L;
+      const mx = (p[0] + q[0]) / 2, my = (p[1] + q[1]) / 2;
+      if ((mx - cx) * nx + (my - cy) * ny < 0) { nx = -nx; ny = -ny; }
+      return { px: p[0] + nx * d, py: p[1] + ny * d, dx, dy };
+    });
+    return P.map((_, i) => {
+      const a = lines[(i + n - 1) % n], b = lines[i];
+      const den = a.dx * b.dy - a.dy * b.dx;
+      const t = ((b.px - a.px) * b.dy - (b.py - a.py) * b.dx) / den;
+      return [a.px + a.dx * t, a.py + a.dy * t];
+    });
+  }
+  const TGT_IPSC_CARD = polyOffset(TGT_IPSC_OUT, 5);
+  function inPoly(P, x, y) {
+    let c = false;
+    for (let i = 0, j = P.length - 1; i < P.length; j = i++) {
+      const a = P[i], b = P[j];
+      if ((a[1] > y) !== (b[1] > y) && x < ((b[0] - a[0]) * (y - a[1])) / (b[1] - a[1]) + a[0]) c = !c;
+    }
+    return c;
+  }
+  function polyDist(P, x, y) {
+    let m = Infinity;
+    for (let i = 0; i < P.length; i++) {
+      const a = P[i], b = P[(i + 1) % P.length], dx = b[0] - a[0], dy = b[1] - a[1];
+      const t = Math.max(0, Math.min(1, ((x - a[0]) * dx + (y - a[1]) * dy) / (dx * dx + dy * dy)));
+      m = Math.min(m, Math.hypot(x - a[0] - t * dx, y - a[1] - t * dy));
+    }
+    return m;
+  }
+  /* Trifft das Loch (Radius r) die Fläche oder berührt es ihre Linie? */
+  const touches = (P, x, y, r) => inPoly(P, x, y) || polyDist(P, x, y) <= r;
+  const BDS_C = 275;
+  const TGT = {
+    ipsc: {
+      k: 'ipsc', name: 'IPSC-Scheibe', short: 'IPSC',
+      frame: { x0: -20, y0: -20, w: 490, h: 610 },
+      /* Ziehpunkte: Ecken der Pappe an der oberen und unteren Kante */
+      ref: [TGT_IPSC_CARD[0], TGT_IPSC_CARD[1], TGT_IPSC_CARD[4], TGT_IPSC_CARD[5]],
+      refHint: 'die vier Ecken der Pappe oben und unten',
+      region: (x, y) => inPoly(TGT_IPSC_OUT, x, y) || polyDist(TGT_IPSC_OUT, x, y) <= 4,
+      score(x, y, r) {
+        if (touches(TGT_IPSC_A, x, y, r)) return 'A';
+        if (touches(TGT_IPSC_C, x, y, r)) return 'C';
+        if (touches(TGT_IPSC_OUT, x, y, r)) return 'D';
+        return 'M';
+      }
+    },
+    bds: {
+      k: 'bds', name: 'BDS-Kurzwaffenscheibe', short: 'BDS',
+      frame: { x0: 0, y0: 0, w: 550, h: 550 },
+      /* Ziehpunkte: oben, rechts, unten, links am Außenrand des schwarzen Rings (Durchmesser 200 mm) */
+      ref: [[BDS_C, BDS_C - 100], [BDS_C + 100, BDS_C], [BDS_C, BDS_C + 100], [BDS_C - 100, BDS_C]],
+      refHint: 'oben, rechts, unten und links an den Außenrand des schwarzen Rings',
+      region: (x, y) => Math.hypot(x - BDS_C, y - BDS_C) <= 262,
+      score(x, y, r) {
+        const d = Math.hypot(x - BDS_C, y - BDS_C) - r;
+        if (d <= 25) return 10;
+        const n = 10 - Math.ceil((d - 25) / 25 - 1e-9);
+        return n >= 1 ? n : 0;
+      },
+      inner: (x, y, r) => Math.hypot(x - BDS_C, y - BDS_C) - r <= 12.5
+    }
+  };
+  /* Geschossdurchmesser in mm aus dem Kaliber der Waffe. */
+  const TGT_CALS = [['9,0', '9 mm'], ['9,1', '.38/.357'], ['10,2', '.40/10 mm'], ['11,5', '.45'], ['5,7', '.22']];
+  function tgtBd(cal) {
+    const c = String(cal || '').toLowerCase();
+    if (/\.?22\b|5[,.]6/.test(c)) return 5.7;
+    if (/\.?45|11[,.]43/.test(c)) return 11.5;
+    if (/\.?40\b|10\s?mm|10[,.]2/.test(c)) return 10.2;
+    if (/\.?38|\.?357|9[,.]1/.test(c)) return 9.1;
+    return 9;
+  }
+  /* Wertung einer Auswertung (Treffer in mm). */
+  function tgtScore(t) {
+    const def = TGT[t.kind] || TGT.ipsc, r = (+t.bd || 9) / 2, hits = Array.isArray(t.hits) ? t.hits : [];
+    if (def.k === 'ipsc') {
+      const z = { A: 0, C: 0, D: 0, M: 0 };
+      hits.forEach((h) => { z[def.score(h[0], h[1], r)]++; });
+      const onT = z.A + z.C + z.D, shots = +t.shots > 0 ? Math.max(+t.shots, hits.length) : hits.length;
+      const miss = z.M + Math.max(0, shots - hits.length), maj = t.pf === 'major';
+      const pts = z.A * 5 + z.C * (maj ? 4 : 3) + z.D * (maj ? 2 : 1) - miss * 10;
+      const time = +t.time > 0 ? +t.time : null;
+      return { kind: 'ipsc', A: z.A, C: z.C, D: z.D, miss, hits: onT, shots, pts, hf: time ? Math.max(0, pts) / time : null, aPct: onT ? (z.A / onT) * 100 : null, time };
+    }
+    const rings = hits.map((h) => def.score(h[0], h[1], r));
+    const x = hits.filter((h) => def.inner(h[0], h[1], r)).length;
+    const shots = +t.shots > 0 ? Math.max(+t.shots, hits.length) : hits.length;
+    const s = sum(rings, (v) => v), cnt = new Array(11).fill(0);
+    rings.forEach((v) => cnt[v]++);
+    cnt[0] += Math.max(0, shots - hits.length);
+    return { kind: 'bds', rings, sum: s, x, shots, avg: shots ? s / shots : null, cnt, miss: cnt[0] };
+  }
+  const tgtZoneOf = (t, h) => (TGT[t.kind] || TGT.ipsc).score(h[0], h[1], (+t.bd || 9) / 2);
+
+  /* ---------- Bildverarbeitung ---------- */
+  /* Projektive Abbildung aus vier Punktpaaren (Scheibe in mm → Bild in px). */
+  function tgtHomog(src, dst) {
+    const A = [], b = [];
+    for (let i = 0; i < 4; i++) {
+      const x = src[i][0], y = src[i][1], X = dst[i][0], Y = dst[i][1];
+      A.push([x, y, 1, 0, 0, 0, -X * x, -X * y]); b.push(X);
+      A.push([0, 0, 0, x, y, 1, -Y * x, -Y * y]); b.push(Y);
+    }
+    for (let c = 0; c < 8; c++) {
+      let p = c;
+      for (let r = c + 1; r < 8; r++) if (Math.abs(A[r][c]) > Math.abs(A[p][c])) p = r;
+      if (Math.abs(A[p][c]) < 1e-12) return null;
+      [A[c], A[p]] = [A[p], A[c]]; [b[c], b[p]] = [b[p], b[c]];
+      for (let r = 0; r < 8; r++) {
+        if (r === c) continue;
+        const f = A[r][c] / A[c][c];
+        if (!f) continue;
+        for (let k = c; k < 8; k++) A[r][k] -= f * A[c][k];
+        b[r] -= f * b[c];
+      }
+    }
+    const h = b.map((v, i) => v / A[i][i]);
+    return [h[0], h[1], h[2], h[3], h[4], h[5], h[6], h[7], 1];
+  }
+  const hApply = (H, x, y) => { const w = H[6] * x + H[7] * y + H[8]; return [(H[0] * x + H[1] * y + H[2]) / w, (H[3] * x + H[4] * y + H[5]) / w]; };
+  /* Entzerrt das Foto auf die Scheibe: S Pixel je mm, Ausschnitt frame (mm). */
+  function tgtRectify(src, H, fr, S) {
+    const W = Math.round(fr.w * S), Hh = Math.round(fr.h * S), out = new Uint8ClampedArray(W * Hh * 4);
+    const sd = src.data, sw = src.width, sh = src.height;
+    for (let j = 0; j < Hh; j++) {
+      const y = fr.y0 + (j + 0.5) / S;
+      for (let i = 0; i < W; i++) {
+        const x = fr.x0 + (i + 0.5) / S;
+        const w = H[6] * x + H[7] * y + H[8];
+        const X = (H[0] * x + H[1] * y + H[2]) / w - 0.5, Y = (H[3] * x + H[4] * y + H[5]) / w - 0.5;
+        const o = (j * W + i) * 4;
+        if (!(X >= 0 && Y >= 0 && X < sw - 1 && Y < sh - 1)) { out[o] = out[o + 1] = out[o + 2] = 128; out[o + 3] = 255; continue; }
+        const x0 = X | 0, y0 = Y | 0, fx = X - x0, fy = Y - y0, p = (y0 * sw + x0) * 4, q = p + sw * 4;
+        for (let c = 0; c < 3; c++) {
+          const a = sd[p + c] + (sd[p + 4 + c] - sd[p + c]) * fx, bb = sd[q + c] + (sd[q + 4 + c] - sd[q + c]) * fx;
+          out[o + c] = a + (bb - a) * fy;
+        }
+        out[o + 3] = 255;
+      }
+    }
+    return { data: out, width: W, height: Hh };
+  }
+  function grayOf(img) {
+    const n = img.width * img.height, g = new Float32Array(n), d = img.data;
+    for (let i = 0; i < n; i++) g[i] = 0.299 * d[i * 4] + 0.587 * d[i * 4 + 1] + 0.114 * d[i * 4 + 2];
+    return g;
+  }
+  /* Fensterzählung je Zeile/Spalte für Erosion und Dilatation mit quadratischem Fenster. */
+  function morph(bin, W, Hh, r, erode) {
+    if (r < 1) return bin;
+    /* Am Bildrand zählt nur der Teil des Fensters im Bild. */
+    const tmp = new Uint8Array(W * Hh), out = new Uint8Array(W * Hh);
+    for (let j = 0; j < Hh; j++) {
+      let c = 0;
+      const row = j * W;
+      for (let i = -r; i < W + r; i++) {
+        const a = i + r, b = i - r - 1;
+        if (a < W && a >= 0) c += bin[row + a];
+        if (b >= 0 && b < W) c -= bin[row + b];
+        if (i >= 0 && i < W) {
+          if (erode) { const lo = Math.max(0, i - r), hi = Math.min(W - 1, i + r); tmp[row + i] = c === hi - lo + 1 ? 1 : 0; }
+          else tmp[row + i] = c > 0 ? 1 : 0;
+        }
+      }
+    }
+    for (let i = 0; i < W; i++) {
+      let c = 0;
+      for (let j = -r; j < Hh + r; j++) {
+        const a = j + r, b = j - r - 1;
+        if (a < Hh && a >= 0) c += tmp[a * W + i];
+        if (b >= 0 && b < Hh) c -= tmp[b * W + i];
+        if (j >= 0 && j < Hh) {
+          if (erode) { const lo = Math.max(0, j - r), hi = Math.min(Hh - 1, j + r); out[j * W + i] = c === hi - lo + 1 ? 1 : 0; }
+          else out[j * W + i] = c > 0 ? 1 : 0;
+        }
+      }
+    }
+    return out;
+  }
+  function ringClass(g, W, Hh, S, fr, th, reg) {
+    const N = 180, rin = new Float32Array(N), rout = new Float32Array(N);
+    const val = (x, y) => {
+      const X = (x - fr.x0) * S - 0.5, Y = (y - fr.y0) * S - 0.5;
+      if (!(X >= 0 && Y >= 0 && X < W - 1 && Y < Hh - 1)) return 255;
+      const x0 = X | 0, y0 = Y | 0, fx = X - x0, fy = Y - y0, o = y0 * W + x0;
+      const a = g[o] + (g[o + 1] - g[o]) * fx, b = g[o + W] + (g[o + W + 1] - g[o + W]) * fx;
+      return a + (b - a) * fy;
+    };
+    let bad = 0;
+    for (let k = 0; k < N; k++) {
+      const c = Math.cos((2 * Math.PI * k) / N), s = Math.sin((2 * Math.PI * k) / N), prof = [];
+      for (let r = 20; r <= 130; r += 0.5) prof.push(val(BDS_C + r * c, BDS_C + r * s) < th ? 1 : 0);
+      const at = (i) => 20 + i * 0.5, run = (i, v) => { for (let j = i; j < i + 6 && j < prof.length; j++) if (prof[j] !== v) return false; return true; };
+      let a = -1, b = -1;
+      for (let i = 0; i < prof.length; i++) if (prof[i] === 1 && at(i) >= 30 && at(i) <= 75 && run(i, 1)) { a = i; break; }
+      if (a >= 0) for (let i = a + 6; i < prof.length; i++) if (prof[i] === 0 && at(i) >= 75 && run(i, 0)) { b = i; break; }
+      if (a < 0 || b < 0) { bad++; rin[k] = NaN; rout[k] = NaN; continue; }
+      rin[k] = at(a) - 0.25; rout[k] = at(b) - 0.25;
+    }
+    if (bad > N * 0.4) return null;
+    const med = (arr) => {
+      const out = new Float32Array(N);
+      for (let k = 0; k < N; k++) {
+        const w = [];
+        for (let d = -8; d <= 8; d++) { const v = arr[(k + d + N) % N]; if (!Number.isNaN(v)) w.push(v); }
+        w.sort((x, y) => x - y);
+        out[k] = w.length ? w[(w.length / 2) | 0] : NaN;
+      }
+      return out;
+    };
+    const ri = med(rin), ro = med(rout);
+    const cls = new Uint8Array(W * Hh);
+    for (let j = 0; j < Hh; j++) for (let i = 0; i < W; i++) {
+      const q = j * W + i;
+      if (!reg[q]) continue;
+      const x = fr.x0 + (i + 0.5) / S - BDS_C, y = fr.y0 + (j + 0.5) / S - BDS_C, r = Math.hypot(x, y);
+      if (r < 25 || r > 135) continue;
+      let k = Math.round(((Math.atan2(y, x) + 2 * Math.PI) % (2 * Math.PI)) / ((2 * Math.PI) / N)) % N;
+      const a = Number.isNaN(ri[k]) ? 50 : ri[k], b = Number.isNaN(ro[k]) ? 100 : ro[k];
+      cls[q] = r >= a && r <= b ? 1 : 0;
+    }
+    return cls;
+  }
+  function majority(b, m, W, Hh, r) {
+    const W1 = W + 1, S = new Int32Array(W1 * (Hh + 1)), out = new Uint8Array(W * Hh);
+    for (let j = 0; j < Hh; j++) { let rs = 0; for (let i = 0; i < W; i++) { rs += b[j * W + i]; S[(j + 1) * W1 + i + 1] = S[j * W1 + i + 1] + rs; } }
+    for (let j = 0; j < Hh; j++) {
+      const y0 = Math.max(0, j - r), y1 = Math.min(Hh, j + r + 1);
+      for (let i = 0; i < W; i++) {
+        if (!m[j * W + i]) continue;
+        const x0 = Math.max(0, i - r), x1 = Math.min(W, i + r + 1);
+        const c = S[y1 * W1 + x1] - S[y0 * W1 + x1] - S[y1 * W1 + x0] + S[y0 * W1 + x0];
+        out[j * W + i] = c * 2 > (y1 - y0) * (x1 - x0) ? 1 : 0;
+      }
+    }
+    return out;
+  }
+  const mOpen = (b, W, H, r) => morph(morph(b, W, H, r, true), W, H, r, false);
+  const mClose = (b, W, H, r) => morph(morph(b, W, H, r, false), W, H, r, true);
+  function otsu(g, mask) {
+    const hist = new Float64Array(256);
+    let n = 0;
+    for (let i = 0; i < g.length; i += 2) if (!mask || mask[i]) { hist[Math.max(0, Math.min(255, g[i] | 0))]++; n++; }
+    let sumAll = 0;
+    for (let i = 0; i < 256; i++) sumAll += i * hist[i];
+    let wB = 0, sB = 0, best = 0, th = 128;
+    for (let t = 0; t < 256; t++) {
+      wB += hist[t]; if (!wB) continue;
+      const wF = n - wB; if (!wF) break;
+      sB += t * hist[t];
+      const mB = sB / wB, mF = (sumAll - sB) / wF, v = wB * wF * (mB - mF) * (mB - mF);
+      if (v > best) { best = v; th = t; }
+    }
+    return th;
+  }
+  /* Mittelwert der Umgebung, nur über Pixel derselben Klasse (keine Kanten an Ringgrenzen). */
+  function maskedBlur(g, m, W, Hh, r) {
+    const W1 = W + 1, S = new Float64Array(W1 * (Hh + 1)), C = new Float64Array(W1 * (Hh + 1)), out = new Float32Array(W * Hh);
+    for (let j = 0; j < Hh; j++) {
+      let rs = 0, rc = 0;
+      for (let i = 0; i < W; i++) {
+        const k = j * W + i;
+        if (m[k]) { rs += g[k]; rc++; }
+        S[(j + 1) * W1 + i + 1] = S[j * W1 + i + 1] + rs;
+        C[(j + 1) * W1 + i + 1] = C[j * W1 + i + 1] + rc;
+      }
+    }
+    for (let j = 0; j < Hh; j++) {
+      const y0 = Math.max(0, j - r), y1 = Math.min(Hh, j + r + 1);
+      for (let i = 0; i < W; i++) {
+        const x0 = Math.max(0, i - r), x1 = Math.min(W, i + r + 1);
+        const c = C[y1 * W1 + x1] - C[y0 * W1 + x1] - C[y1 * W1 + x0] + C[y0 * W1 + x0];
+        out[j * W + i] = c ? (S[y1 * W1 + x1] - S[y0 * W1 + x1] - S[y1 * W1 + x0] + S[y0 * W1 + x0]) / c : g[j * W + i];
+      }
+    }
+    return out;
+  }
+  function madSigma(diff, mask, cls, want) {
+    const v = [];
+    for (let i = 0; i < diff.length; i += 3) if (mask[i] && cls[i] === want) v.push(Math.abs(diff[i]));
+    if (v.length < 50) return 12;
+    v.sort((a, b) => a - b);
+    return Math.max(3, v[(v.length / 2) | 0] * 1.4826);
+  }
+  /* Sucht Einschüsse im entzerrten Bild. Ergebnis: Treffermitten in mm. */
+  function tgtDetect(rect, def, fr, S, bd) {
+    const W = rect.width, Hh = rect.height, n = W * Hh;
+    const rpx = (bd / 2) * S, A1 = Math.PI * rpx * rpx;
+    const g0 = grayOf(rect), g = new Float32Array(n);
+    for (let j = 0; j < Hh; j++) for (let i = 0; i < W; i++) {
+      let s = 0, c = 0;
+      for (let dj = -1; dj <= 1; dj++) for (let di = -1; di <= 1; di++) { const x = i + di, y = j + dj; if (x >= 0 && y >= 0 && x < W && y < Hh) { s += g0[y * W + x]; c++; } }
+      g[j * W + i] = s / c;
+    }
+    const reg = new Uint8Array(n);
+    for (let j = 0; j < Hh; j++) for (let i = 0; i < W; i++) reg[j * W + i] = def.region(fr.x0 + (i + 0.5) / S, fr.y0 + (j + 0.5) / S) ? 1 : 0;
+    /* Klassen: 0 hell, 1 dunkel (schwarzer Ring der BDS-Scheibe). Löcher selbst ändern die Klasse nicht. */
+    let cls = new Uint8Array(n);
+    if (def.k === 'bds') {
+      const th = otsu(g, reg);
+      for (let i = 0; i < n; i++) cls[i] = reg[i] && g[i] < th ? 1 : 0;
+      /* Innen- und Außenkante des schwarzen Rings je Richtung messen; der Median über Nachbarrichtungen
+         blendet Löcher an der Kante aus. Notfalls Mehrheitsfilter. */
+      cls = ringClass(g, W, Hh, S, fr, th, reg) || majority(cls, reg, W, Hh, Math.max(3, Math.round(rpx * 1.8)));
+    }
+    const m0 = new Uint8Array(n), m1 = new Uint8Array(n);
+    for (let i = 0; i < n; i++) { if (reg[i]) { if (cls[i]) m1[i] = 1; else m0[i] = 1; } }
+    const Rb = Math.max(6, Math.round(rpx * 5));
+    const b0 = maskedBlur(g, m0, W, Hh, Rb), b1 = def.k === 'bds' ? maskedBlur(g, m1, W, Hh, Rb) : null;
+    const diff = new Float32Array(n);
+    for (let i = 0; i < n; i++) diff[i] = g[i] - (cls[i] ? b1[i] : b0[i]);
+    const s0 = madSigma(diff, reg, cls, 0), s1 = madSigma(diff, reg, cls, 1);
+    const T0 = Math.max(16, 4 * s0), T1 = Math.max(16, 4 * s1);
+    /* Am Übergang Schwarz/Weiß ist das Bild unscharf: dort keine Suche (schmaler Streifen). */
+    let edge = null;
+    if (def.k === 'bds') {
+      const eb = Math.max(1, Math.round(rpx * 0.25)), a = morph(cls, W, Hh, eb, true), inv = new Uint8Array(n);
+      for (let i = 0; i < n; i++) inv[i] = cls[i] ? 0 : 1;
+      const b = morph(inv, W, Hh, eb, true);
+      edge = new Uint8Array(n);
+      for (let i = 0; i < n; i++) edge[i] = a[i] || b[i] ? 0 : 1;
+    }
+    let cand = new Uint8Array(n);
+    for (let i = 0; i < n; i++) {
+      if (!reg[i] || (edge && edge[i])) continue;
+      if (cls[i]) cand[i] = diff[i] > T1 ? 1 : 0;
+      else cand[i] = diff[i] < -T0 || (def.k === 'ipsc' && diff[i] > T0 * 1.4) ? 1 : 0;
+    }
+    cand = mOpen(cand, W, Hh, Math.max(1, Math.round(rpx * 0.35)));
+    /* Zusammenhängende Flecken */
+    const lab = new Int32Array(n), stack = new Int32Array(n), hits = [], comps = [];
+    let L = 0;
+    for (let s = 0; s < n; s++) {
+      if (!cand[s] || lab[s]) continue;
+      L++;
+      let sp = 0, area = 0, minx = W, maxx = 0, miny = Hh, maxy = 0;
+      const px = [];
+      stack[sp++] = s; lab[s] = L;
+      while (sp) {
+        const k = stack[--sp], x = k % W, y = (k / W) | 0;
+        area++; px.push(k);
+        if (x < minx) minx = x; if (x > maxx) maxx = x; if (y < miny) miny = y; if (y > maxy) maxy = y;
+        if (x > 0 && cand[k - 1] && !lab[k - 1]) { lab[k - 1] = L; stack[sp++] = k - 1; }
+        if (x < W - 1 && cand[k + 1] && !lab[k + 1]) { lab[k + 1] = L; stack[sp++] = k + 1; }
+        if (y > 0 && cand[k - W] && !lab[k - W]) { lab[k - W] = L; stack[sp++] = k - W; }
+        if (y < Hh - 1 && cand[k + W] && !lab[k + W]) { lab[k + W] = L; stack[sp++] = k + W; }
+      }
+      if (area < A1 * 0.25) continue;
+      const bw = maxx - minx + 1, bh = maxy - miny + 1;
+      comps.push({ px, area, bw, bh, fill: area / (bw * bh), asp: Math.max(bw, bh) / Math.min(bw, bh) });
+    }
+    /* Typische Fläche eines einzelnen Lochs (mit Schmauchrand) aus den runden Flecken dieses Bildes */
+    const singles = comps.filter((c) => c.asp < 1.25 && c.fill > 0.62 && c.area < A1 * 4).map((c) => c.area).sort((a, b) => a - b);
+    const one = singles.length >= 3 ? Math.max(A1 * 0.6, singles[(singles.length / 2) | 0]) : A1;
+    for (const cp of comps) {
+      const { px, area, bw, bh, fill, asp } = cp;
+      const k = area > one * 1.6 ? Math.min(6, Math.round(area / one)) : 1;
+      if (k === 1 && (asp > 2.6 || fill < 0.4)) continue;
+      if (k > 1 && (fill < 0.3 || Math.max(bw, bh) > Math.sqrt(one / Math.PI) * 2 * (k + 1.5))) continue;
+      if (k === 1) {
+        let sx = 0, sy = 0;
+        px.forEach((q) => { sx += q % W; sy += (q / W) | 0; });
+        hits.push([fr.x0 + (sx / area + 0.5) / S, fr.y0 + (sy / area + 0.5) / S, area]);
+        continue;
+      }
+      /* Überlappende Löcher: k-Means über die Pixel */
+      let mx = 0, my = 0;
+      px.forEach((q) => { mx += q % W; my += (q / W) | 0; });
+      mx /= area; my /= area;
+      const cs = [];
+      for (let c = 0; c < k; c++) {
+        let bq = px[0], bdd = -1;
+        px.forEach((q) => {
+          const x = q % W, y = (q / W) | 0;
+          const d2 = cs.length ? Math.min.apply(null, cs.map((cc) => (cc[0] - x) * (cc[0] - x) + (cc[1] - y) * (cc[1] - y))) : (x - mx) * (x - mx) + (y - my) * (y - my);
+          if (d2 > bdd) { bdd = d2; bq = q; }
+        });
+        cs.push([bq % W, (bq / W) | 0]);
+      }
+      for (let it = 0; it < 10; it++) {
+        const acc = cs.map(() => [0, 0, 0]);
+        px.forEach((q) => {
+          const x = q % W, y = (q / W) | 0;
+          let bi = 0, bd2 = Infinity;
+          cs.forEach((c, ci) => { const d2 = (c[0] - x) * (c[0] - x) + (c[1] - y) * (c[1] - y); if (d2 < bd2) { bd2 = d2; bi = ci; } });
+          acc[bi][0] += x; acc[bi][1] += y; acc[bi][2]++;
+        });
+        acc.forEach((a, ci) => { if (a[2]) cs[ci] = [a[0] / a[2], a[1] / a[2]]; });
+      }
+      cs.forEach((c) => hits.push([fr.x0 + (c[0] + 0.5) / S, fr.y0 + (c[1] + 0.5) / S, A1]));
+    }
+    /* Höchstens 80 Vorschläge, die deutlichsten zuerst */
+    return hits.sort((a, b) => b[2] - a[2]).slice(0, 80).map((h) => [round(h[0], 1), round(h[1], 1)]);
+  }
+  /* Findet den schwarzen Ring der BDS-Scheibe im Foto und setzt die Ziehpunkte an seinen Rand. */
+  function tgtAutoBds(src) {
+    const k = Math.min(1, 480 / Math.max(src.width, src.height));
+    const W = Math.max(1, Math.round(src.width * k)), Hh = Math.max(1, Math.round(src.height * k)), n = W * Hh;
+    const g = new Float32Array(n);
+    for (let j = 0; j < Hh; j++) for (let i = 0; i < W; i++) {
+      const p = (Math.min(src.height - 1, Math.round((j + 0.5) / k)) * src.width + Math.min(src.width - 1, Math.round((i + 0.5) / k))) * 4;
+      g[j * W + i] = 0.299 * src.data[p] + 0.587 * src.data[p + 1] + 0.114 * src.data[p + 2];
+    }
+    const th = otsu(g, null), dark = new Uint8Array(n);
+    for (let i = 0; i < n; i++) dark[i] = g[i] < th ? 1 : 0;
+    const lab = new Int32Array(n), st = new Int32Array(n);
+    let L = 0, best = null;
+    for (let s = 0; s < n; s++) {
+      if (!dark[s] || lab[s]) continue;
+      L++;
+      let sp = 0, area = 0, x0 = W, x1 = 0, y0 = Hh, y1 = 0;
+      st[sp++] = s; lab[s] = L;
+      while (sp) {
+        const q = st[--sp], x = q % W, y = (q / W) | 0;
+        area++;
+        if (x < x0) x0 = x; if (x > x1) x1 = x; if (y < y0) y0 = y; if (y > y1) y1 = y;
+        if (x > 0 && dark[q - 1] && !lab[q - 1]) { lab[q - 1] = L; st[sp++] = q - 1; }
+        if (x < W - 1 && dark[q + 1] && !lab[q + 1]) { lab[q + 1] = L; st[sp++] = q + 1; }
+        if (y > 0 && dark[q - W] && !lab[q - W]) { lab[q - W] = L; st[sp++] = q - W; }
+        if (y < Hh - 1 && dark[q + W] && !lab[q + W]) { lab[q + W] = L; st[sp++] = q + W; }
+      }
+      const bw = x1 - x0 + 1, bh = y1 - y0 + 1;
+      if (area < n * 0.004 || bw < 12 || bh < 12) continue;
+      const asp = bw / bh, fill = area / (bw * bh);
+      if (asp < 0.55 || asp > 1.8 || fill < 0.35 || fill > 0.85) continue;
+      if (x0 === 0 || y0 === 0 || x1 === W - 1 || y1 === Hh - 1) continue;
+      const cx = ((x0 + x1) / 2) | 0, cy = ((y0 + y1) / 2) | 0;
+      const ring = !dark[cy * W + cx];
+      const sc = area * (ring ? 2 : 1) * (1 - Math.abs(Math.log(asp)) * 0.5) * (Math.abs(fill - 0.59) < 0.15 ? 1.4 : 1);
+      if (!best || sc > best.sc) best = { sc, x0, x1, y0, y1 };
+    }
+    if (!best) return null;
+    const f = (v) => v / k;
+    const cx = f((best.x0 + best.x1 + 1) / 2), cy = f((best.y0 + best.y1 + 1) / 2);
+    return [[cx, f(best.y0)], [f(best.x1 + 1), cy], [cx, f(best.y1 + 1)], [f(best.x0), cy]];
+  }
+  /* Feinjustierung: verschiebt die vier Punkte so, dass hell und dunkel der Scheibe am besten zum Foto passen.
+     BDS: schwarzer Ring gegen die weißen Flächen innen und außen. IPSC: Pappe gegen Hintergrund am Rand. */
+  function tgtSamples(def, coarse) {
+    const out = [];
+    if (def.k === 'bds') {
+      for (let a = 0; a < 64; a++) {
+        const c = Math.cos((a * Math.PI) / 32), s = Math.sin((a * Math.PI) / 32);
+        [52.5, 55, 60, 75, 90, 95, 97.5].forEach((r) => out.push([BDS_C + r * c, BDS_C + r * s, 1]));
+        [6, 18, 36, 44, 47.5, 102.5, 105, 110, 118].forEach((r) => out.push([BDS_C + r * c, BDS_C + r * s, 0]));
+      }
+      return out;
+    }
+    /* Paare dicht an der Schnittkante, damit das Maximum scharf ist */
+    (coarse ? [[-6, 1], [-12, 1], [-20, 1], [6, 0], [12, 0], [20, 0]] : [[-1.2, 1], [-2.5, 1], [-4, 1], [-7, 1], [1.2, 0], [2.5, 0], [4, 0], [7, 0]]).forEach((o) => {
+      const P = polyOffset(TGT_IPSC_CARD, o[0]);
+      P.forEach((p, i) => {
+        const q = P[(i + 1) % P.length], L = Math.hypot(q[0] - p[0], q[1] - p[1]), n = Math.max(2, Math.round(L / 12));
+        for (let k = 0; k < n; k++) out.push([p[0] + ((q[0] - p[0]) * (k + 0.5)) / n, p[1] + ((q[1] - p[1]) * (k + 0.5)) / n, o[1]]);
+      });
+    });
+    return out;
+  }
+  function tgtRefine(def, src, hp0) {
+    const k = Math.min(1, 1400 / Math.max(src.width, src.height));
+    const W = Math.max(1, Math.round(src.width * k)), Hh = Math.max(1, Math.round(src.height * k)), g = new Float32Array(W * Hh);
+    for (let j = 0; j < Hh; j++) for (let i = 0; i < W; i++) {
+      const p = (Math.min(src.height - 1, Math.floor((j + 0.5) / k)) * src.width + Math.min(src.width - 1, Math.floor((i + 0.5) / k))) * 4;
+      g[j * W + i] = 0.299 * src.data[p] + 0.587 * src.data[p + 1] + 0.114 * src.data[p + 2];
+    }
+    let smp = tgtSamples(def, true);
+    const val = (x, y) => {
+      if (!(x >= 0 && y >= 0 && x < W - 1 && y < Hh - 1)) return null;
+      const x0 = x | 0, y0 = y | 0, fx = x - x0, fy = y - y0, o = y0 * W + x0;
+      const a = g[o] + (g[o + 1] - g[o]) * fx, b = g[o + W] + (g[o + W + 1] - g[o + W]) * fx;
+      return a + (b - a) * fy;
+    };
+    const score = (hp) => {
+      const H = tgtHomog(def.ref, hp);
+      if (!H) return -1e9;
+      let s1 = 0, q1 = 0, n1 = 0, s0 = 0, q0 = 0, n0 = 0;
+      for (const p of smp) {
+        const w = hApply(H, p[0], p[1]), v = val(w[0], w[1]);
+        if (v == null) continue;
+        if (p[2]) { s1 += v; q1 += v * v; n1++; } else { s0 += v; q0 += v * v; n0++; }
+      }
+      if (n1 < smp.length * 0.15 || n0 < smp.length * 0.15) return -1e9;
+      const m1 = s1 / n1, m0 = s0 / n0, v1 = q1 / n1 - m1 * m1, v0 = q0 / n0 - m0 * m0;
+      const d = def.k === 'bds' ? m0 - m1 : Math.abs(m0 - m1);
+      return d / Math.sqrt(Math.max(4, (v0 + v1) / 2));
+    };
+    let hp = hp0.map((p) => [p[0] * k, p[1] * k]), best = -1e9;
+    const spread = Math.max(Math.hypot(hp[0][0] - hp[2][0], hp[0][1] - hp[2][1]), Math.hypot(hp[1][0] - hp[3][0], hp[1][1] - hp[3][1]));
+    /* IPSC: erst grob (weiter Fangbereich), dann fein an der Kante. BDS: ein Durchgang. */
+    const passes = def.k === 'ipsc' ? [true, false] : [false];
+    for (const coarse of passes) {
+      smp = tgtSamples(def, coarse);
+      best = score(hp);
+      let step = Math.max(1, spread * (coarse ? 0.03 : 0.006)), it = 0;
+      while (step > 0.15 && it < 600) {
+        let moved = false;
+        for (let i = 0; i < 4; i++) for (let c = 0; c < 2; c++) for (const sg of [1, -1]) {
+          it++;
+          const t = hp.map((p) => p.slice());
+          t[i][c] += sg * step;
+          const sc = score(t);
+          if (sc > best + 1e-6) { best = sc; hp = t; moved = true; }
+        }
+        if (!moved) step /= 2;
+      }
+    }
+    return { hp: hp.map((p) => [p[0] / k, p[1] / k]), score: best };
+  }
+  /* Startlage der Ziehpunkte, wenn nichts erkannt wurde: Scheibe mittig auf 80 % des Bildes. */
+  function tgtDefaultHandles(def, w, h) {
+    const box = def.k === 'ipsc' ? { x0: -5, y0: -5, w: 460, h: 580 } : { x0: 0, y0: 0, w: 550, h: 550 };
+    const k = Math.min((w * 0.8) / box.w, (h * 0.8) / box.h), ox = (w - box.w * k) / 2 - box.x0 * k, oy = (h - box.h * k) / 2 - box.y0 * k;
+    return def.ref.map((p) => [ox + p[0] * k, oy + p[1] * k]);
+  }
+
+  /* ---------- Zeichnen ---------- */
+  const TGT_ZC = { A: '#16a34a', C: '#f59e0b', D: '#ef4444', M: '#6b7280' };
+  const tgtRingColor = (v) => (v >= 10 ? '#16a34a' : v === 9 ? '#65a30d' : v >= 7 ? '#f59e0b' : v >= 1 ? '#ef4444' : '#6b7280');
+  /* Linien der Scheibe in mm (für SVG über dem entzerrten Bild). */
+  function tgtLinesSVG(def, map, sw) {
+    const pts = (P) => P.map((p) => { const q = map(p[0], p[1]); return round(q[0], 1) + ',' + round(q[1], 1); }).join(' ');
+    const circ = (r) => { const P = []; for (let a = 0; a < 72; a++) P.push([BDS_C + r * Math.cos((a * Math.PI) / 36), BDS_C + r * Math.sin((a * Math.PI) / 36)]); return P; };
+    const line = (P, w, c) => '<polygon points="' + pts(P) + '" fill="none" stroke="' + c + '" stroke-width="' + w + '" stroke-linejoin="round"/>';
+    const both = (P) => line(P, sw * 2.2, 'rgba(0,0,0,.55)') + line(P, sw, '#fff');
+    if (def.k === 'ipsc') return both(TGT_IPSC_CARD) + both(TGT_IPSC_OUT) + both(TGT_IPSC_C) + both(TGT_IPSC_A);
+    let h = '';
+    for (let n = 1; n <= 10; n++) h += both(circ(25 + (10 - n) * 25));
+    return h + both(circ(12.5));
+  }
+  function tgtHitsSVG(t, hits, opt) {
+    const def = TGT[t.kind] || TGT.ipsc, r = (+t.bd || 9) / 2, R = Math.max(r, 5.5);
+    return hits.map((h, i) => {
+      const v = def.score(h[0], h[1], r), c = def.k === 'ipsc' ? TGT_ZC[v] : tgtRingColor(v);
+      return '<g data-hit="' + i + '"><circle cx="' + h[0] + '" cy="' + h[1] + '" r="' + round(R, 1) + '" fill="' + c + '" fill-opacity=".28" stroke="' + c + '" stroke-width="2"/>' +
+        (opt && opt.labels ? '<text x="' + h[0] + '" y="' + round(h[1] - R - 3, 1) + '" text-anchor="middle" font-size="12" font-weight="700" fill="#fff" stroke="#000" stroke-width="3" paint-order="stroke">' + (def.k === 'ipsc' ? v : v) + '</text>' : '') + '</g>';
+    }).join('');
+  }
+  /* Gespeicherte Auswertung: Foto mit Zonen und Treffern. */
+  function tgtBoardHTML(t) {
+    const ph = photosOf(t.id)[0], fr = t.frame || (TGT[t.kind] || TGT.ipsc).frame, def = TGT[t.kind] || TGT.ipsc;
+    if (!ph) return '';
+    return '<button type="button" class="tgt-board static" data-act="viewPhoto:' + esc(ph.id) + '" aria-label="Foto der Scheibe öffnen"><img src="' + esc(ph.data) + '" alt="Scheibe"><svg viewBox="' + [fr.x0, fr.y0, fr.w, fr.h].join(' ') + '" preserveAspectRatio="none" aria-hidden="true">' + tgtLinesSVG(def, (x, y) => [x, y], 0.9) + tgtHitsSVG(t, t.hits || [], { labels: true }) + '</svg></button>';
+  }
+  function tgtSumHTML(t) {
+    const s = tgtScore(t);
+    if (s.kind === 'ipsc') {
+      return '<div class="tgt-zones">' + [['A', s.A], ['C', s.C], ['D', s.D], ['Miss', s.miss]].map((z) => '<div style="--zc:' + (TGT_ZC[z[0]] || TGT_ZC.M) + '"><b>' + z[1] + '</b><span>' + z[0] + '</span></div>').join('') + '</div>';
+    }
+    const parts = [];
+    for (let v = 10; v >= 0; v--) if (s.cnt[v]) parts.push('<div style="--zc:' + tgtRingColor(v) + '"><b>' + s.cnt[v] + '×</b><span>' + (v ? v : 'Fehler') + '</span></div>');
+    return '<div class="tgt-zones">' + (parts.join('') || '<div><b>0</b><span>Treffer</span></div>') + '</div>';
+  }
+  function tgtTitle(t) {
+    const s = tgtScore(t);
+    return s.kind === 'ipsc' ? 'IPSC · ' + s.pts + ' Punkte' : 'BDS · ' + s.sum + ' Ringe';
+  }
+  function tgtRow(t) {
+    const s = tgtScore(t), gun = G(t.gid), ph = photosOf(t.id)[0];
+    const end = s.kind === 'ipsc' ? (s.hf != null ? '<div class="v">' + nfx(s.hf, 2) + '</div><div class="vs">Hit Factor</div>' : '<div class="v">' + (s.aPct != null ? n0(s.aPct) + ' %' : '–') + '</div><div class="vs">A-Anteil</div>')
+      : '<div class="v">' + (s.avg != null ? nfx(s.avg, 1) : '–') + '</div><div class="vs">Ø Ring</div>';
+    const sub = s.kind === 'ipsc' ? s.A + ' A · ' + s.C + ' C · ' + s.D + ' D' + (s.miss ? ' · ' + s.miss + ' Miss' : '') : plural(s.shots, 'Schuss', 'Schuss') + (s.x ? ' · ' + s.x + ' Innenzehner' : '');
+    return '<button type="button" class="row" data-act="showTgt:' + esc(t.id) + '">' + (ph ? '<img class="row-img" src="' + esc(ph.thumb || ph.data) + '" alt="">' : '<span class="ico acc">' + I.target + '</span>') +
+      '<div class="main"><div class="t">' + esc(tgtTitle(t)) + '</div><div class="s">' + esc([dayMon(t.date), sub, gun ? gun.name : ''].filter(Boolean).join(' · ')) + '</div></div><div class="end">' + end + '</div>' + I.chev + '</button>';
+  }
+  /* Kleiner Verlauf: ein Wert je Auswertung, die letzten 20. */
+  function tgtChartSVG(list, val, fmt, label) {
+    const S = list.slice(-20).filter((t) => val(t) != null), n = S.length;
+    if (n < 2) return '';
+    const W = 320, H = 150, L = 42, R = 8, T = 12, B = 24, vs = S.map(val);
+    let lo = Math.min.apply(null, vs), hi = Math.max.apply(null, vs);
+    if (hi - lo < 1e-6) { lo -= 1; hi += 1; }
+    const pad = (hi - lo) * 0.15; lo -= pad; hi += pad;
+    const X = (i) => round(L + (i * (W - R - L)) / (n - 1), 1), Y = (v) => round(T + ((hi - v) / (hi - lo)) * (H - T - B), 1);
+    let h = '';
+    [hi - pad, (hi + lo) / 2, lo + pad].forEach((v) => { h += '<line class="grid" x1="' + L + '" x2="' + (W - R) + '" y1="' + Y(v) + '" y2="' + Y(v) + '"/><text x="' + (L - 6) + '" y="' + round(Y(v) + 3.5, 1) + '" text-anchor="end">' + esc(fmt(v)) + '</text>'; });
+    h += '<polyline class="ln" points="' + S.map((t, i) => X(i) + ',' + Y(val(t))).join(' ') + '"/>' + S.map((t, i) => '<circle class="bd" cx="' + X(i) + '" cy="' + Y(val(t)) + '" r="3.4"/>').join('');
+    h += '<text x="' + X(0) + '" y="' + (H - 6) + '" text-anchor="start">' + esc(dayMon(S[0].date)) + '</text><text x="' + X(n - 1) + '" y="' + (H - 6) + '" text-anchor="end">' + esc(dayMon(S[n - 1].date)) + '</text>';
+    return '<svg class="pchart" viewBox="0 0 ' + W + ' ' + H + '" role="img" aria-label="' + esc(label) + '">' + h + '</svg>';
+  }
+  /* Abschnitt in „Trefferbilder“: Auswertungen mit Statistik. */
+  function tgtSectionHTML() {
+    const all = live('tgt').sort((a, b) => String(a.date).localeCompare(String(b.date)) || (+a.c || 0) - (+b.c || 0));
+    let h = sec('Scheibenauswertung', all.length ? '<span class="meta">' + all.length + '</span>' : '');
+    if (!all.length) {
+      return h + '<div class="card c-sec" style="font-size:15px">Fotografiere eine IPSC- oder BDS-Scheibe. Die App findet die Einschüsse, du korrigierst per Tippen, und sie zählt A, C und D oder die Ringe.</div><div class="btns one"><button type="button" class="btn" data-act="tgtNew">' + I.camera + ' Scheibe auswerten</button></div>';
+    }
+    const ip = all.filter((t) => t.kind !== 'bds'), bd = all.filter((t) => t.kind === 'bds');
+    if (ip.length) {
+      const last = ip.slice(-10).map(tgtScore), ap = last.filter((s) => s.aPct != null), hf = last.filter((s) => s.hf != null);
+      h += '<div class="card tgt-stat"><div class="tgt-stat-h">IPSC</div><div class="tiles"><div class="tile"><b>' + (ap.length ? n0(sum(ap, (s) => s.aPct) / ap.length) + ' %' : '–') + '</b><span>Ø A-Anteil</span></div><div class="tile"><b>' + (hf.length ? nfx(sum(hf, (s) => s.hf) / hf.length, 2) : '–') + '</b><span>Ø Hit Factor</span></div><div class="tile"><b>' + n0(sum(last, (s) => s.miss)) + '</b><span>Miss</span></div></div>' +
+        tgtChartSVG(ip, (t) => tgtScore(t).aPct, (v) => n0(v) + ' %', 'A-Anteil je Auswertung') + '<p class="chart-sub">' + (ip.length > 10 ? 'Kacheln: die letzten 10 von ' + ip.length + ' Auswertungen.' : plural(ip.length, 'Auswertung', 'Auswertungen') + '.') + (ip.length >= 2 ? ' Verlauf: A-Anteil je Auswertung.' : '') + '</p></div>';
+    }
+    if (bd.length) {
+      const last = bd.slice(-10).map(tgtScore), av = last.filter((s) => s.avg != null), best = bd.map(tgtScore).sort((a, b) => (b.avg || 0) - (a.avg || 0))[0];
+      h += '<div class="card tgt-stat"><div class="tgt-stat-h">BDS 25 m Präzision</div><div class="tiles"><div class="tile"><b>' + (av.length ? nfx(sum(av, (s) => s.avg) / av.length, 2) : '–') + '</b><span>Ø Ring je Schuss</span></div><div class="tile"><b>' + (best && best.avg != null ? nfx(best.avg, 2) : '–') + '</b><span>Bester Schnitt</span></div><div class="tile"><b>' + n0(sum(last, (s) => s.x)) + '</b><span>Innenzehner</span></div></div>' +
+        tgtChartSVG(bd, (t) => tgtScore(t).avg, (v) => nfx(v, 1), 'Ringschnitt je Auswertung') + '<p class="chart-sub">' + (bd.length > 10 ? 'Kacheln: die letzten 10 von ' + bd.length + ' Auswertungen.' : plural(bd.length, 'Auswertung', 'Auswertungen') + '.') + (bd.length >= 2 ? ' Verlauf: Ringe je Schuss.' : '') + '</p></div>';
+    }
+    h += '<div class="group" style="margin-top:12px">' + all.slice().reverse().slice(0, 12).map(tgtRow).join('') + '</div>';
+    h += '<div class="btns one"><button type="button" class="btn" data-act="tgtNew">' + I.camera + ' Scheibe auswerten</button></div>';
+    return h;
+  }
+
+  /* ---------- Ablauf: Foto → Ausrichten → Treffer → Speichern ---------- */
+  const TGT_S = 2; /* Pixel je mm für die Suche */
+  const TGT_SAVE_S = 1.5; /* Pixel je mm für das gespeicherte Bild */
+  let TGT_ST = null;
+  function tgtNew(preset) {
+    preset = preset || {};
+    const lastT = live('tgt').sort(byDateDesc)[0];
+    const gun = G(preset.gid);
+    const st = { kind: preset.kind || (lastT ? lastT.kind : 'ipsc'), bd: gun ? tgtBd(gun.cal) : lastT ? +lastT.bd || 9 : 9, preset, step: 'pick', hits: [], hist: [] };
+    TGT_ST = st;
+    st.entry = openSheet({
+      title: 'Scheibe auswerten',
+      left: { label: 'Abbrechen' },
+      right: { label: 'Weiter', bold: true, fn: () => { if (st.next) st.next(); } },
+      render: () => '<div class="tgt-flow" data-tgt></div>',
+      mount: (root, e) => { st.entry = e; st.root = root.querySelector('[data-tgt]'); tgtGo(st, 'pick'); }
+    });
+    return st;
+  }
+  function tgtNav(st, right) {
+    const rb = st.entry.wrap.querySelector('[data-sheet="right"]');
+    if (rb) { rb.style.visibility = right ? 'visible' : 'hidden'; if (right) rb.textContent = right; }
+  }
+  function tgtGo(st, step) {
+    st.step = step;
+    st.next = null;
+    if (step === 'pick') return tgtPick(st);
+    if (step === 'align') return tgtAlign(st);
+    if (step === 'mark') return tgtMark(st);
+  }
+  function tgtPick(st) {
+    tgtNav(st, null);
+    const kinds = [['ipsc', 'IPSC-Scheibe'], ['bds', 'BDS 25 m Präzision']];
+    st.root.innerHTML =
+      sec('Scheibe') + '<div class="hscroll">' + kinds.map((k) => '<button type="button" class="fchip" aria-pressed="' + (st.kind === k[0]) + '" data-tk="' + k[0] + '">' + k[1] + '</button>').join('') + '</div>' +
+      sec('Geschossdurchmesser') + '<div class="hscroll">' + TGT_CALS.map((c) => '<button type="button" class="fchip" aria-pressed="' + (Math.abs(parseNum(c[0]) - st.bd) < 0.05) + '" data-tb="' + c[0] + '">' + c[1] + '<small>' + c[0] + ' mm</small></button>').join('') + '</div>' +
+      note('Der Durchmesser zählt für Linientreffer: Berührt das Loch die Linie, gilt der höhere Wert.') +
+      sec('Foto') + '<div class="card tgt-tips"><div>' + I.camera + '<span>Ganze Scheibe aufs Bild, möglichst gerade von vorn.</span></div><div>' + I.light + '<span>Gleichmäßiges Licht, kein Blitz, keine Spiegelung.</span></div><div>' + I.target + '<span>Abgeklebte Löcher stören nicht, die App sucht nur offene Löcher.</span></div></div>' +
+      '<div class="btns"><button type="button" class="btn" data-tcam>' + I.camera + ' Kamera</button><button type="button" class="btn tint" data-tlib>' + I.image + ' Mediathek</button></div>';
+    st.root.onclick = (ev) => {
+      const k = ev.target.closest('[data-tk]');
+      if (k) { st.kind = k.dataset.tk; return tgtPick(st); }
+      const b = ev.target.closest('[data-tb]');
+      if (b) { st.bd = parseNum(b.dataset.tb); return tgtPick(st); }
+      const c = ev.target.closest('[data-tcam],[data-tlib]');
+      if (c) tgtPickFile(!!c.hasAttribute('data-tcam'), (img) => tgtLoad(st, img));
+    };
+  }
+  function tgtPickFile(camera, cb) {
+    const inp = document.createElement('input');
+    inp.type = 'file'; inp.accept = 'image/*'; inp.style.display = 'none';
+    if (camera) inp.setAttribute('capture', 'environment');
+    document.body.appendChild(inp);
+    inp.addEventListener('change', async () => {
+      const f = (inp.files || [])[0];
+      inp.remove();
+      if (!f) return;
+      try { cb(await readImage(f, 2200, 0.9)); } catch (e) { toast(e.message || 'Bild konnte nicht gelesen werden'); }
+    });
+    inp.click();
+  }
+  /* Bild laden, Pixel lesen, Ziehpunkte setzen. */
+  function tgtLoad(st, pic) {
+    return new Promise((resolve) => {
+      const img = new Image();
+      img.onload = () => {
+        const c = document.createElement('canvas');
+        c.width = img.naturalWidth; c.height = img.naturalHeight;
+        const cx = c.getContext('2d');
+        cx.drawImage(img, 0, 0);
+        st.img = img; st.canvas = c;
+        st.src = cx.getImageData(0, 0, c.width, c.height);
+        const def = TGT[st.kind];
+        let auto = def.k === 'bds' ? tgtAutoBds(st.src) : null;
+        if (auto) { const r = tgtRefine(def, st.src, auto); if (r.score > 1.5) auto = r.hp; }
+        st.auto = !!auto;
+        st.hp = auto || tgtDefaultHandles(def, c.width, c.height);
+        tgtGo(st, 'align');
+        resolve(st);
+      };
+      img.onerror = () => { toast('Bild konnte nicht gelesen werden'); resolve(st); };
+      img.src = pic.data;
+    });
+  }
+  function tgtRefSVG(def) {
+    const fr = def.k === 'ipsc' ? { x0: -15, y0: -15, w: 480, h: 600 } : { x0: 60, y0: 60, w: 430, h: 430 };
+    let h = tgtLinesSVG(def, (x, y) => [x, y], 3);
+    if (def.k === 'bds') h = '<circle cx="275" cy="275" r="100" fill="#111"/><circle cx="275" cy="275" r="50" fill="#fff"/>' + h;
+    else h = '<polygon points="' + TGT_IPSC_CARD.map((p) => p.join(',')).join(' ') + '" fill="#c8a679"/>' + h;
+    h += def.ref.map((p, i) => '<circle cx="' + p[0] + '" cy="' + p[1] + '" r="22" fill="var(--acc)"/><text x="' + p[0] + '" y="' + (p[1] + 9) + '" text-anchor="middle" font-size="26" font-weight="700" fill="#fff">' + (i + 1) + '</text>').join('');
+    return '<svg class="tgt-ref" viewBox="' + [fr.x0, fr.y0, fr.w, fr.h].join(' ') + '" aria-hidden="true">' + h + '</svg>';
+  }
+  function tgtAlign(st) {
+    const def = TGT[st.kind];
+    tgtNav(st, 'Weiter');
+    st.root.innerHTML = '<div class="card tgt-howto">' + tgtRefSVG(def) + '<p>Zieh die Punkte <b>1 bis 4</b> auf ' + esc(def.refHint) + '. Die weißen Linien müssen dann auf den Linien der Scheibe liegen.' + (st.auto ? ' Die Punkte sind schon am erkannten Ring gesetzt, prüf sie kurz.' : '') + '</p></div>' +
+      '<div class="tgt-stage" data-stage><canvas></canvas><svg data-ov></svg><div class="tgt-loupe" data-loupe hidden><canvas width="132" height="132"></canvas></div></div>' +
+      '<div class="btns"><button type="button" class="btn tint" data-tfit>' + I.sparkle + ' Einpassen</button><button type="button" class="btn" data-tfind>Treffer suchen</button></div>' +
+      '<div class="btns"><button type="button" class="btn tint" data-treset>Zurücksetzen</button><button type="button" class="btn tint" data-tback>Anderes Foto</button></div>' +
+      note('„Einpassen“ rückt die Punkte nach dem Foto zurecht. Setz sie dafür vorher grob an die richtigen Stellen.');
+    const stage = st.root.querySelector('[data-stage]'), cv = stage.querySelector('canvas'), ov = stage.querySelector('[data-ov]'), lp = stage.querySelector('[data-loupe]'), lc = lp.querySelector('canvas');
+    const W = st.canvas.width, Hh = st.canvas.height;
+    cv.width = Math.min(W, 1400); cv.height = Math.round((Hh * cv.width) / W);
+    cv.getContext('2d').drawImage(st.canvas, 0, 0, cv.width, cv.height);
+    ov.setAttribute('viewBox', '0 0 ' + W + ' ' + Hh);
+    const draw = () => {
+      const H = tgtHomog(def.ref, st.hp), u = W / (stage.clientWidth || 360);
+      let h = H ? tgtLinesSVG(def, (x, y) => hApply(H, x, y), 1.4 * u) : '';
+      h += st.hp.map((p, i) => '<g><circle cx="' + p[0] + '" cy="' + p[1] + '" r="' + 13 * u + '" fill="var(--acc)" fill-opacity=".35" stroke="#fff" stroke-width="' + 2 * u + '"/><circle cx="' + p[0] + '" cy="' + p[1] + '" r="' + 2.2 * u + '" fill="#fff"/><text x="' + p[0] + '" y="' + (p[1] - 17 * u) + '" text-anchor="middle" font-size="' + 15 * u + '" font-weight="700" fill="#fff" stroke="#000" stroke-width="' + 3 * u + '" paint-order="stroke">' + (i + 1) + '</text></g>').join('');
+      ov.innerHTML = h;
+    };
+    const toImg = (ev) => { const r = cv.getBoundingClientRect(); return [((ev.clientX - r.left) / r.width) * W, ((ev.clientY - r.top) / r.height) * Hh]; };
+    const loupe = (p) => {
+      const z = 3, s = 132 / z, x = lc.getContext('2d');
+      x.fillStyle = '#000'; x.fillRect(0, 0, 132, 132);
+      x.drawImage(st.canvas, p[0] - s / 2, p[1] - s / 2, s, s, 0, 0, 132, 132);
+      x.strokeStyle = '#ff3b30'; x.lineWidth = 1.5;
+      x.beginPath(); x.moveTo(66, 50); x.lineTo(66, 82); x.moveTo(50, 66); x.lineTo(82, 66); x.stroke();
+      const r = cv.getBoundingClientRect();
+      lp.style.left = ((p[0] / W) * r.width < r.width / 2 ? r.width - 142 : 10) + 'px';
+    };
+    let drag = -1;
+    ov.addEventListener('pointerdown', (ev) => {
+      const p = toImg(ev), u = W / (stage.clientWidth || 360);
+      let bi = -1, bd = 34 * u;
+      st.hp.forEach((q, i) => { const d = Math.hypot(q[0] - p[0], q[1] - p[1]); if (d < bd) { bd = d; bi = i; } });
+      if (bi < 0) return;
+      drag = bi; st.dragOff = [st.hp[bi][0] - p[0], st.hp[bi][1] - p[1]];
+      ov.setPointerCapture(ev.pointerId); lp.hidden = false; loupe(st.hp[bi]); ev.preventDefault();
+    });
+    ov.addEventListener('pointermove', (ev) => {
+      if (drag < 0) return;
+      const p = toImg(ev);
+      st.hp[drag] = [Math.max(0, Math.min(W, p[0] + st.dragOff[0])), Math.max(0, Math.min(Hh, p[1] + st.dragOff[1]))];
+      draw(); loupe(st.hp[drag]); ev.preventDefault();
+    });
+    const up = () => { drag = -1; lp.hidden = true; };
+    ov.addEventListener('pointerup', up); ov.addEventListener('pointercancel', up);
+    st.root.onclick = (ev) => {
+      if (ev.target.closest('[data-treset]')) { st.hp = (def.k === 'bds' && tgtAutoBds(st.src)) || tgtDefaultHandles(def, W, Hh); draw(); return; }
+      if (ev.target.closest('[data-tfit]')) {
+        const r = tgtRefine(def, st.src, st.hp);
+        if (r.score > 1.5) { st.hp = r.hp; draw(); toast('Punkte eingepasst'); } else toast('Konnte die Scheibe nicht sicher erkennen. Bitte von Hand setzen.');
+        return;
+      }
+      if (ev.target.closest('[data-tback]')) { tgtGo(st, 'pick'); return; }
+      if (ev.target.closest('[data-tfind]')) st.next();
+    };
+    st.next = () => tgtFind(st);
+    st.redraw = draw;
+    requestAnimationFrame(draw);
+    draw();
+  }
+  /* Entzerren und Löcher suchen (dauert auf dem Handy einen Moment). */
+  function tgtFind(st) {
+    const def = TGT[st.kind], H = tgtHomog(def.ref, st.hp);
+    if (!H) { toast('Die Punkte liegen ungünstig. Bitte neu setzen.'); return Promise.resolve(st); }
+    st.root.insertAdjacentHTML('beforeend', '<div class="tgt-busy" data-busy><div class="spin"></div>Suche Einschüsse …</div>');
+    return new Promise((resolve) => setTimeout(() => {
+      try {
+        st.H = H;
+        st.frame = def.frame;
+        const rect = tgtRectify(st.src, H, def.frame, TGT_S);
+        st.hits = tgtDetect(rect, def, def.frame, TGT_S, st.bd);
+        st.found = st.hits.length;
+        st.hist = [];
+        st.rectSave = tgtRectify(st.src, H, def.frame, TGT_SAVE_S);
+        tgtGo(st, 'mark');
+      } catch (e) { console.error(e); toast('Auswertung fehlgeschlagen: ' + (e.message || e)); const b = st.root.querySelector('[data-busy]'); if (b) b.remove(); }
+      resolve(st);
+    }, 30));
+  }
+  /* Treffer prüfen: Tippen setzt einen Treffer, Tippen auf einen Treffer entfernt ihn. */
+  function tgtMark(st) {
+    const def = TGT[st.kind], fr = st.frame || def.frame;
+    tgtNav(st, st.edit ? 'Sichern' : 'Weiter');
+    st.root.innerHTML = '<div class="tgt-sum" data-sum></div>' +
+      '<div class="tgt-tools"><button type="button" class="btn sm tint" data-tzoom>' + I.search + (st.zoom ? 'Ganze Scheibe' : 'Vergrößern') + '</button><button type="button" class="btn sm tint" data-tundo' + (st.hist.length ? '' : ' disabled') + '>Rückgängig</button></div>' +
+      '<div class="tgt-zoomwrap' + (st.zoom ? ' z' : '') + '" data-zw><div class="tgt-board" data-board><canvas></canvas><svg data-hv viewBox="' + [fr.x0, fr.y0, fr.w, fr.h].join(' ') + '" preserveAspectRatio="none"></svg></div></div>' +
+      note((st.found != null ? 'Gefunden: ' + plural(st.found, 'Einschuss', 'Einschüsse') + '. ' : '') + 'Tippe auf ein Loch ohne Markierung, um einen Treffer zu setzen. Tippe auf eine Markierung, um sie zu entfernen.') +
+      (st.edit ? '<div class="btns one"><button type="button" class="btn" data-tok>Sichern</button></div>' : '<div class="btns"><button type="button" class="btn tint" data-tre>Neu ausrichten</button><button type="button" class="btn" data-tok>Weiter</button></div>');
+    const cv = st.root.querySelector('[data-board] canvas'), sv = st.root.querySelector('[data-hv]');
+    cv.width = st.rectSave.width; cv.height = st.rectSave.height;
+    cv.getContext('2d').putImageData(new ImageData(st.rectSave.data, st.rectSave.width, st.rectSave.height), 0, 0);
+    const t = { kind: st.kind, bd: st.bd, hits: st.hits };
+    const draw = () => {
+      t.hits = st.hits;
+      sv.innerHTML = tgtLinesSVG(def, (x, y) => [x, y], st.zoom ? 0.5 : 0.9) + tgtHitsSVG(t, st.hits, { labels: true });
+      st.root.querySelector('[data-sum]').innerHTML = tgtSumHTML(t) + '<p class="tgt-sum-t">' + esc(def.k === 'ipsc' ? plural(st.hits.length, 'Treffer', 'Treffer') + ' markiert' : tgtScore(t).sum + ' Ringe · ' + plural(st.hits.length, 'Treffer', 'Treffer')) + '</p>';
+      const u = st.root.querySelector('[data-tundo]'); if (u) u.disabled = !st.hist.length;
+    };
+    sv.addEventListener('click', (ev) => {
+      const r = sv.getBoundingClientRect(), x = fr.x0 + ((ev.clientX - r.left) / r.width) * fr.w, y = fr.y0 + ((ev.clientY - r.top) / r.height) * fr.h;
+      const R = Math.max(st.bd / 2, 5.5) + 2;
+      let bi = -1, bd = R;
+      st.hits.forEach((h, i) => { const d = Math.hypot(h[0] - x, h[1] - y); if (d <= bd) { bd = d; bi = i; } });
+      st.hist.push(st.hits.slice());
+      if (bi >= 0) st.hits.splice(bi, 1); else st.hits.push([round(x, 1), round(y, 1)]);
+      draw();
+    });
+    st.root.onclick = (ev) => {
+      if (ev.target.closest('[data-tzoom]')) { st.zoom = !st.zoom; return tgtMark(st); }
+      if (ev.target.closest('[data-tundo]')) { if (st.hist.length) { st.hits = st.hist.pop(); draw(); } return; }
+      if (ev.target.closest('[data-tre]')) { if (st.src) tgtGo(st, 'align'); else toast('Für eine gespeicherte Auswertung gibt es kein Originalfoto mehr.'); return; }
+      if (ev.target.closest('[data-tok]')) st.next();
+    };
+    st.next = () => tgtDone(st);
+    draw();
+  }
+  function tgtDone(st) {
+    if (st.edit) {
+      const t = G(st.edit);
+      if (!t) return closeSheet(st.entry);
+      return save(Object.assign(clone(t), { hits: st.hits.map((h) => [h[0], h[1]]) })).then(() => { toast('Treffer gespeichert'); closeSheet(st.entry); });
+    }
+    const c = document.createElement('canvas');
+    c.width = st.rectSave.width; c.height = st.rectSave.height;
+    c.getContext('2d').putImageData(new ImageData(st.rectSave.data, st.rectSave.width, st.rectSave.height), 0, 0);
+    const th = document.createElement('canvas'), k = 360 / Math.max(c.width, c.height);
+    th.width = Math.round(c.width * k); th.height = Math.round(c.height * k);
+    th.getContext('2d').drawImage(c, 0, 0, th.width, th.height);
+    const draft = { kind: st.kind, bd: st.bd, hits: st.hits.map((h) => [h[0], h[1]]), frame: st.frame, photo: { data: c.toDataURL('image/jpeg', 0.82), thumb: th.toDataURL('image/jpeg', 0.7), w: c.width, h: c.height } };
+    closeSheet(st.entry);
+    return tgtForm(null, Object.assign({}, st.preset || {}, { draft }));
+  }
+  /* Speichern: Datum, Waffe, Munition, Schüsse, Zeit, Faktor. */
+  function tgtForm(t, preset) {
+    const isNew = !t;
+    const d = isNew ? preset.draft : null;
+    const kind = isNew ? d.kind : t.kind;
+    const lastT = live('tgt').filter((x) => x.kind === kind).sort(byDateDesc)[0];
+    const ses = G((preset && preset.sid) || (t && t.sid));
+    const runs = ses ? runsOf(ses).map(runTime).filter((x) => x != null).slice(-4) : [];
+    const base = t ? clone(t) : Object.assign({ date: today(), dist: lastT ? lastT.dist : kind === 'bds' ? 25 : 10, gid: lastT && G(lastT.gid) ? lastT.gid : '', aid: lastT && G(lastT.aid) ? lastT.aid : '', pf: lastT ? lastT.pf || 'minor' : 'minor', shots: d.hits.length }, preset || {});
+    delete base.draft;
+    const fields2 = kind === 'ipsc'
+      ? [{ k: 'shots', l: 'Abgegebene Schüsse', type: 'int', min: 0, hint: 'Schüsse ohne Treffer auf der Scheibe zählen als Miss (−10).' }, { k: 'time', l: 'Zeit', type: 'num', min: 0, unit: 's', ph: 'optional, für den Hit Factor', chips: runs.map((x) => nfx(x, 2)) }, { k: 'pf', l: 'Faktor', type: 'seg', opts: [['minor', 'Minor'], ['major', 'Major']] }]
+      : [{ k: 'shots', l: 'Abgegebene Schüsse', type: 'int', min: 0, hint: 'Schüsse ohne Treffer zählen als Fehler (0 Ringe).' }];
+    const cur = () => Object.assign({ kind, bd: isNew ? d.bd : t.bd, hits: isNew ? d.hits : t.hits }, {});
+    openForm({
+      title: isNew ? (kind === 'ipsc' ? 'IPSC-Scheibe' : 'BDS-Scheibe') : 'Auswertung bearbeiten',
+      sections: [
+        { fields: [{ k: 'date', l: 'Datum', type: 'date', req: 1 }, { k: 'gid', l: 'Waffe', type: 'select', opts: gunOpts(), missing: '– gelöschte Waffe –' }, { k: 'aid', l: 'Munition', type: 'select', opts: ammoOpts(), missing: '– gelöschte Munition –' }, { k: 'dist', l: 'Entfernung', type: 'num', min: 1, unit: 'm', chips: kind === 'bds' ? ['25'] : ['5', '10', '15', '25'] }] },
+        { h: 'Wertung', fields: fields2 },
+        { fields: [{ k: 'note', l: 'Notiz', type: 'textarea', ph: 'Drill, Haltung, Visier …' }] }
+      ],
+      tail: '<div class="calc" data-tcalc></div>',
+      values: base,
+      onDelete: isNew ? null : () => removeRec(t.id, 'Auswertung gelöscht', photosOf(t.id)),
+      deleteLabel: 'Auswertung löschen',
+      mount(root) {
+        const box = root.querySelector('[data-tcalc]');
+        const upd = () => {
+          const v = collectFields(root, []).out;
+          const s = tgtScore(Object.assign(cur(), { shots: v.shots, time: v.time, pf: v.pf }));
+          box.innerHTML = s.kind === 'ipsc'
+            ? '<div><span>Treffer</span><b>' + s.A + ' A · ' + s.C + ' C · ' + s.D + ' D' + (s.miss ? ' · ' + s.miss + ' Miss' : '') + '</b></div><div><span>Punkte (' + (v.pf === 'major' ? 'Major' : 'Minor') + ')</span><b>' + s.pts + '</b></div><div><span>Hit Factor</span><b>' + (s.hf != null ? nfx(s.hf, 4) : 'Zeit eingeben') + '</b></div>'
+            : '<div><span>Ringe</span><b>' + s.sum + ' von ' + s.shots * 10 + '</b></div><div><span>Schnitt je Schuss</span><b>' + (s.avg != null ? nfx(s.avg, 2) : '–') + '</b></div><div><span>Innenzehner</span><b>' + s.x + '</b></div>';
+        };
+        root.addEventListener('input', upd); root.addEventListener('change', upd); root.addEventListener('click', () => setTimeout(upd, 0));
+        upd();
+      },
+      onSave(v) {
+        const rec = Object.assign(isNew ? { t: 'tgt', id: nid(), kind, bd: d.bd, hits: d.hits, frame: d.frame } : clone(t), { date: v.date, gid: v.gid, aid: v.aid, dist: v.dist, shots: v.shots, note: v.note });
+        if (kind === 'ipsc') Object.assign(rec, { time: v.time, pf: v.pf || 'minor' });
+        if (isNew && preset && preset.sid) rec.sid = preset.sid;
+        const ph = isNew ? savePhotos(rec.id, [Object.assign({ kind: 'Trefferbild' }, d.photo)], 'Trefferbild') : [];
+        return save.apply(null, [rec].concat(ph)).then(() => { toast('Auswertung gespeichert'); if (isNew && !(preset && preset.sid)) showTgt(rec.id); });
+      }
+    });
+  }
+  /* Treffer einer gespeicherten Auswertung nachträglich ändern (auf dem gespeicherten Bild). */
+  function tgtEditHits(id) {
+    const t = G(id), ph = photosOf(id)[0];
+    if (!t || !ph) return;
+    const img = new Image();
+    img.onload = () => {
+      const def = TGT[t.kind] || TGT.ipsc, fr = t.frame || def.frame;
+      const c = document.createElement('canvas');
+      c.width = Math.round(fr.w * TGT_SAVE_S); c.height = Math.round(fr.h * TGT_SAVE_S);
+      const cx = c.getContext('2d');
+      cx.drawImage(img, 0, 0, c.width, c.height);
+      const st = { kind: t.kind, bd: +t.bd || 9, hits: (t.hits || []).map((h) => [h[0], h[1]]), hist: [], frame: fr, edit: id, rectSave: cx.getImageData(0, 0, c.width, c.height) };
+      TGT_ST = st;
+      st.entry = openSheet({
+        title: 'Treffer bearbeiten', left: { label: 'Abbrechen' }, right: { label: 'Sichern', bold: true, fn: () => { if (st.next) st.next(); } },
+        render: () => '<div class="tgt-flow" data-tgt></div>',
+        mount: (root, e) => { st.entry = e; st.root = root.querySelector('[data-tgt]'); tgtMark(st); }
+      });
+    };
+    img.src = ph.data;
+  }
+  function showTgt(id) {
+    openSheet({
+      title: 'Scheibe', live: true,
+      right: { label: 'Bearbeiten', fn: () => { const t = G(id); if (t) tgtForm(t); } },
+      render: (e) => {
+        const t = G(id);
+        if (!t) { gone(e); return ''; }
+        const s = tgtScore(t), gun = G(t.gid), a = G(t.aid), ses = G(t.sid);
+        let h = tgtBoardHTML(t);
+        h += '<div class="sheet-title"><h3>' + esc(tgtTitle(t)) + '</h3><p>' + esc([fd(t.date), (TGT[t.kind] || TGT.ipsc).name, gun ? gun.name : ''].filter(Boolean).join(' · ')) + '</p></div>';
+        h += s.kind === 'ipsc'
+          ? '<div class="tiles"><div class="tile"><b>' + s.pts + '</b><span>Punkte ' + (t.pf === 'major' ? 'Major' : 'Minor') + '</span></div><div class="tile"><b>' + (s.hf != null ? nfx(s.hf, 4) : '–') + '</b><span>Hit Factor</span></div><div class="tile"><b>' + (s.aPct != null ? n0(s.aPct) + ' %' : '–') + '</b><span>A-Anteil</span></div></div>'
+          : '<div class="tiles"><div class="tile"><b>' + s.sum + '</b><span>von ' + s.shots * 10 + ' Ringen</span></div><div class="tile"><b>' + (s.avg != null ? nfx(s.avg, 2) : '–') + '</b><span>Ø je Schuss</span></div><div class="tile"><b>' + s.x + '</b><span>Innenzehner</span></div></div>';
+        h += sec('Treffer') + tgtSumHTML(t);
+        const kv = [['Munition', a ? a.name : ''], ['Entfernung', t.dist ? nd(t.dist, 0) + ' m' : ''], ['Zeit', t.time ? nfx(+t.time, 2) + ' s' : ''], ['Schüsse', s.shots ? n0(s.shots) : ''], ['Geschoss', nfx(+t.bd || 9, 1) + ' mm']].filter((x) => x[1]);
+        h += '<div class="group" style="margin-top:12px">' + kv.map((x) => '<div class="kv"><span>' + x[0] + '</span><b>' + esc(x[1]) + '</b></div>').join('') + '</div>';
+        if (ses) h += '<div class="group" style="margin-top:12px">' + sesRow(ses, true) + '</div>';
+        if (t.note) h += sec('Notiz') + '<div class="card" style="white-space:pre-wrap;font-size:16px">' + esc(t.note) + '</div>';
+        h += '<div class="btns one"><button type="button" class="btn tint" data-act="tgtHits:' + esc(id) + '">' + I.target + ' Treffer bearbeiten</button></div>';
+        h += note(s.kind === 'ipsc' ? 'Wertung nach IPSC: Minor A 5, C 3, D 1, Major A 5, C 4, D 2, Miss −10. Berührt ein Loch die Linie, zählt der höhere Wert. Alle Treffer auf der Scheibe zählen, nicht nur die zwei besten.' : 'Wertung nach BDS: Berührt das Loch den Trennkreis zum höheren Ring, zählt der höhere Ring. Innenzehner zählen bei Ringgleichheit.');
+        return h;
+      }
+    });
+  }
+
+  /* ================= Trainingsbibliothek: Inhalte =================
+     Übungen und Pläne in eigenen Worten nach öffentlich beschriebenen Drills und Aussagen der Schützen.
+     Richtzeiten aus US-Quellen beziehen sich auf Yards (1 yd = 0,91 m); die Meterangaben sind gerundet. */
+  const TL_CATS = [
+    ['basis', 'Abzug & Präzision'], ['draw', 'Ziehen & Anschlag'], ['recoil', 'Rückstoß & Doubletten'], ['trans', 'Zielwechsel'],
+    ['reload', 'Nachladen & Handhabung'], ['hand', 'Einhändig'], ['move', 'Bewegung & Positionen'], ['test', 'Standards & Tests'],
+    ['bds', 'BDS-Disziplinen'], ['dry', 'Trockentraining'], ['own', 'Eigene']
+  ];
+  const TL_LV = ['', 'Einsteiger', 'Fortgeschritten', 'Wettkampf'];
+  /* d: Übung. shots = Schuss je Durchgang, reps = übliche Durchgänge, min = Minuten dafür (Schätzung mit Kleben und Laden) */
+  const TL_DRILLS = [
+    /* ---------- Abzug & Präzision ---------- */
+    { id: 'group', n: 'Gruppenschießen', cat: 'basis', lv: 1, src: 'Klassiker, bei Ben Stoeger als „Group Shooting“', dist: '15–25 m', tgt: '1 Scheibe mit kleinem Spiegel oder Punkt', start: 'Im Anschlag, ohne Zeitdruck', shots: 5, reps: 4, min: 10,
+      steps: ['5 Schuss in Ruhe auf denselben Haltepunkt.', 'Jeden Schuss ansagen: Wo stand Korn oder Punkt, als der Schuss brach?', 'Gruppe ansehen, Streukreis messen, Ursache notieren (Abzug, Griff, Atmung).'],
+      par: 'Keine Zeit. Ziel: Gruppe wird von Serie zu Serie kleiner und liegt im Haltepunkt.',
+      focus: 'Abzug gerade nach hinten, Visier still halten, bis der Schuss gebrochen ist. Auch gut zum Einschießen und zum Prüfen der Munition.', tags: ['BDS', 'IPSC'] },
+    { id: 'balldummy', n: 'Ball & Dummy', cat: 'basis', lv: 1, src: 'Klassische Abzugsübung gegen Mucken', dist: '10–25 m', tgt: '1 Scheibe', start: 'Im Anschlag', shots: 10, reps: 2, min: 10, need: 'Exerzierpatronen (Pufferpatronen)',
+      steps: ['Ein Partner lädt das Magazin gemischt mit scharfen und Exerzierpatronen, du weißt nicht, wann.', 'Jeden Schuss wie einen echten abziehen.', 'Bei einer Exerzierpatrone: zuckt die Mündung nach unten? Dann ist es Mucken (Rückstoß vorwegnehmen).', 'Nach einem Zucker 10 saubere Trockenabzüge, dann weiter.'],
+      par: 'Keine Zeit. Ziel: Bei der Exerzierpatrone bewegt sich nichts außer dem Abzug.',
+      focus: 'Macht sichtbar, was im Schuss verborgen bleibt. Allein: Magazin ohne Hinsehen mischen.', tags: ['BDS', 'IPSC'] },
+    { id: 'wall', n: 'Wandübung', cat: 'dry', lv: 1, dry: 1, src: 'Trockenübung, verbreitet über George Harris', dist: '2–3 cm vor einer leeren Wand', tgt: 'Helle, leere Wand', start: 'Im Anschlag, Waffe entladen', shots: 0, reps: 20, min: 5,
+      steps: ['Waffe entladen und prüfen, Munition aus dem Raum.', 'Mündung 2–3 cm vor die Wand, Visier ausrichten, auf Korn oder Punkt schauen.', 'Abziehen, ohne dass sich das Visier bewegt. Nachhalten.', 'Später einhändig mit starker und schwacher Hand.'],
+      par: 'Keine Zeit. Ziel: 20 Abzüge ohne sichtbare Bewegung.',
+      focus: 'Ohne Ziel gibt es nichts zu korrigieren, du siehst nur, ob der Abzug die Waffe bewegt.', tags: ['BDS', 'IPSC'] },
+    { id: 'coin', n: 'Münze auf dem Schlitten', cat: 'dry', lv: 1, dry: 1, src: 'Trockenübung (Münz- oder Hülsenübung)', dist: 'beliebig', tgt: 'Punkt an der Wand', start: 'Im Anschlag, Waffe entladen', shots: 0, reps: 20, min: 5,
+      steps: ['Münze oder leere Hülse vorn auf den Schlitten legen.', 'Zielen und abziehen.', 'Fällt die Münze, hast du gerissen.'],
+      par: 'Ziel: Münze bleibt 20-mal liegen, später auch einhändig.',
+      focus: 'Bei Schlagbolzenpistolen geht nur der erste Abzug, danach neu spannen.', tags: ['BDS'] },
+    /* ---------- Ziehen & Anschlag ---------- */
+    { id: 'firstshot', n: 'Erster Schuss aus dem Holster', cat: 'draw', lv: 1, src: 'Übliche Grundübung', dist: '7 yd (6,4 m)', tgt: '1 IPSC-Scheibe', start: 'Holster, Hände entspannt', shots: 1, reps: 10, min: 8,
+      steps: ['Auf das Signal ziehen und einen Schuss in A.', 'Holstern, Zeit notieren, wiederholen.'],
+      par: '2,0 s gilt als solide, im Wettkampf deutlich darunter.', focus: 'Griff im Holster fertig bauen, Waffe auf kurzem Weg ins Ziel.', timer: 1, tags: ['IPSC'] },
+    { id: 'jjdraw', n: 'Ziehen gegen sinkende Zeit (nach JJ Racaza)', cat: 'dry', lv: 2, dry: 1, src: 'JJ Racaza, Trockentraining mit Timer', dist: '24 ft (7,3 m), Zielkreis 15 cm', tgt: 'Kreis 15 cm an der Wand', start: 'Holster, Hände entspannt, Waffe entladen', shots: 0, reps: 50, min: 15,
+      steps: ['Par-Zeit am Timer auf 2,0 s stellen (Signal bis Abzug).', 'Ziehen und vor dem zweiten Signal mit ruhigem Visierbild abziehen.', 'Zeit in Schritten senken, bis es nicht mehr sauber geht.', 'Dann etwa 10 % langsamer stellen und viele Wiederholungen in diesem Tempo machen.', 'Später: alles schnell, nur den Abzug bewusst ruhig, Abzugszeitpunkt variieren.'],
+      par: 'Racaza kam so von 2 s über 1 s auf etwa 0,7 s, mit sauberem Bild auf 15 cm in rund 7 m.',
+      focus: 'Erst sauber, dann schnell. Racaza warnt: Wer im Trockentraining nur auf Tempo geht, trifft später schlecht.', tags: ['IPSC'] },
+    { id: 'jjindex', n: 'Griff und Punkt finden (nach JJ Racaza)', cat: 'dry', lv: 1, dry: 1, src: 'JJ Racaza, Trockenkurs', dist: 'beliebig', tgt: 'Punkt an der Wand', start: 'Bereit oder Holster, Waffe entladen', shots: 0, reps: 20, min: 5,
+      steps: ['Waffe präsentieren, Punkt in die Mitte, Hände fest zudrücken: Was macht der Punkt?', 'Augen schließen, präsentieren, Augen öffnen: Wo steht der Punkt?', 'Griff so lange anpassen, bis der Punkt ohne Suchen dasteht.'],
+      par: 'Ziel: Punkt steht nach dem Öffnen der Augen im Fenster.', focus: 'Erst die Spannung im Griff aufbauen, dann den Punkt suchen. Nicht mit den Augen korrigieren.', tags: ['IPSC'] },
+    /* ---------- Rückstoß & Doubletten ---------- */
+    { id: 'doubles', n: 'Doubles', cat: 'recoil', lv: 1, src: 'Ben Stoeger, sein wichtigster Live-Drill', dist: '3–25 yd (3–23 m)', tgt: '1 IPSC-Scheibe', start: 'Holster, Hände entspannt', shots: 2, reps: 8, min: 10,
+      steps: ['Ziehen und zwei schnelle Schüsse (Doublette) in A.', 'Den zweiten Schuss nicht neu bestätigen, im festen Rhythmus schießen.', 'Hinsehen: Was hat das Visier zwischen den Schüssen gemacht?', 'Stoeger schießt gern vier Doubletten hintereinander.'],
+      par: 'Ziehen + 2 Schuss: 3 yd 1,0 s · 5 yd 1,1 · 7 yd 1,2 · 10 yd 1,3 · 15 yd 1,5 · 20 yd 1,8 · 25 yd 2,0 · 50 yd 3,0 s (Stoeger, Skills and Drills Reloaded).',
+      focus: 'Keine Leistungsprüfung: Ursache und Wirkung verbinden. Liegen die Splits sauber um 0,20 s, ein paar Meter zurück.', timer: 1, tags: ['IPSC'] },
+    { id: 'bill', n: 'Bill Drill', cat: 'recoil', lv: 1, src: 'Bill Wilson', dist: '7 yd (6,4 m)', tgt: '1 IPSC-Scheibe', start: 'Holster, Hände entspannt', shots: 6, reps: 4, min: 8,
+      steps: ['Ziehen und 6 Schuss so schnell, wie alle in A bleiben.', 'Zeit und Treffer notieren.'],
+      par: 'Alle 6 in A: 3,5–5,0 s solide, 2,5–3,5 s Wettkampf, unter 2,0 s Spitze.',
+      focus: 'Griff und Rückstoßkontrolle. Bei Stoeger auch auf weitere Entfernung, dort ist ein C in Ordnung.', timer: 1, tags: ['IPSC'] },
+    { id: 'fivebyfive', n: '5×5', cat: 'recoil', lv: 1, src: 'Gila Hayes, über Claude Werner', dist: '5 yd (4,6 m)', tgt: 'Kreis 5 Zoll (13 cm)', start: 'Bereit oder Holster', shots: 5, reps: 5, min: 8,
+      steps: ['5 Schuss in den Kreis in höchstens 5 s.', 'Fünfmal, also 25 Schuss.'],
+      par: 'Alle 25 im Kreis, jede Serie unter 5 s.', focus: 'Tempo finden, bei dem jeder Schuss noch sitzt.', timer: 1, tags: [] },
+    /* ---------- Zielwechsel ---------- */
+    { id: 'blake', n: 'Blake Drill', cat: 'trans', lv: 2, src: 'Benannt nach Blake Miguez, bekannt über Ben Stoeger', dist: '5–15 yd (4,6–14 m)', tgt: '3 IPSC-Scheiben nebeneinander (etwa 1 m Abstand ist üblich)', start: 'Holster, Hände entspannt', shots: 6, reps: 6, min: 10,
+      steps: ['Ziehen und je 2 Schuss auf jede Scheibe.', 'Die Augen zuerst genau auf die Stelle der nächsten Scheibe, die Waffe folgt.'],
+      par: '5 yd 1,8 s · 7 yd 2,0 · 10 yd 2,2 · 15 yd 2,5 s (Stoeger). Treffer: A und knappe C.',
+      focus: 'Sehr schnelle Zielwechsel. Stoeger: Schüsse im festen Tempo abgeben und die Arbeit in die Bewegung zwischen den Scheiben legen.', timer: 1, tags: ['IPSC'] },
+    { id: 'accel', n: 'Accelerator', cat: 'trans', lv: 2, src: 'Ben Stoeger', dist: '7, 15 und 25 yd (6, 14 und 23 m)', tgt: '3 IPSC-Scheiben auf 7, 15 und 25 yd, seitlich etwa 1 yd versetzt', start: 'Hände entspannt an den Seiten', shots: 12, reps: 3, min: 10,
+      steps: ['Je 2 Schuss auf jede Scheibe, Nachladen, wieder je 2.', 'Nah schnell und mit wenig Bestätigung, weit mit klarem Visierbild.'],
+      par: '8 s, gewertet mit IPSC-Punkten von 60: 48 bestanden, 54 gut, 60 sauber.',
+      focus: 'Gänge wechseln: Sind deine Splits auf der nahen Scheibe genauso langsam wie auf der weiten, stimmt etwas nicht.', timer: 1, tags: ['IPSC'] },
+    { id: 'changeup', n: 'Distance Changeup', cat: 'trans', lv: 2, src: 'Ben Stoeger', dist: '5 und 15 yd (4,6 und 14 m)', tgt: '1 Scheibe auf 15 yd, davor 2 Scheiben auf 5 yd, 2 yd auseinander, die weite mittig dahinter', start: 'Hände entspannt an den Seiten', shots: 6, reps: 5, min: 8,
+      steps: ['Je 2 Schuss auf jede Scheibe.', 'Reihenfolge wechseln: nah-weit-nah oder von außen nach innen.'],
+      par: 'Eigene Bestzeit mit A-Treffern auf der weiten Scheibe.', focus: 'Zwischen leichten und schweren Zielen umschalten, ohne zu stocken.', timer: 1, tags: ['IPSC'] },
+    { id: 'elprez', n: 'El Presidente', cat: 'test', lv: 2, src: 'Jeff Cooper', dist: '10 yd (in Europa meist 10 m)', tgt: '3 IPSC-Scheiben, je 1 yd auseinander', start: 'Rücken zu den Scheiben, Hände über den Schultern', shots: 12, reps: 2, min: 8,
+      steps: ['Auf das Signal umdrehen und ziehen.', 'Je 2 Schuss auf jede Scheibe.', 'Nachladen.', 'Wieder je 2 Schuss auf jede Scheibe.'],
+      par: 'Klassisch 10 s mit allen Treffern in A, Wettkampfschützen unter 7 s.', focus: 'Drehung, Ziehen, Zielwechsel und Nachladen in einem Ablauf.', timer: 1, tags: ['IPSC'] },
+    { id: 'eg4', n: '4 Ziele frei, 5 Durchgänge (nach Eric Grauffel)', cat: 'trans', lv: 3, src: 'Eric Grauffel, Trockentraining-Drill', dist: '5–15 m gemischt', tgt: '4 Scheiben in unterschiedlichen Abständen', start: 'Holster', shots: 8, reps: 5, min: 12,
+      steps: ['4 Ziele in beliebiger Reihenfolge, Nachladen.', '4 Ziele, Nachladen, 4 Ziele, Nachladen.', '4 Ziele nur starke Hand, Nachladen.', '4 Ziele nur schwache Hand.', 'Bei jedem Lauf eine andere Reihenfolge wählen.'],
+      par: 'Keine Zeit vorgegeben. Trocken: je Ziel ein Abzug. Scharf: je Ziel 2 Schuss, also 8 je Abschnitt und 40 für den ganzen Lauf.',
+      focus: 'Grauffel schießt nie zweimal gleich: neue Reihenfolge, neue Entscheidungen, kein Auswendiglernen.', timer: 1, tags: ['IPSC'] },
+    /* ---------- Nachladen & Handhabung ---------- */
+    { id: 'onereload', n: '1-Reload-1', cat: 'reload', lv: 1, src: 'Übliche Wettkampfübung', dist: '7 yd (6,4 m)', tgt: '1 IPSC-Scheibe', start: 'Bereit, Waffe mit nur einer Patrone geladen', shots: 2, reps: 8, min: 8,
+      steps: ['Einen Schuss, Waffe bleibt offen.', 'Nachladen.', 'Einen Schuss.'],
+      par: 'Beide in A unter 4 s. Fortgeschrittene messen nur den Split über das Nachladen.', focus: 'Blick bleibt am Ziel, das Magazin kommt zur Waffe in Augenhöhe.', timer: 1, tags: ['IPSC'] },
+    { id: 'doublereload', n: 'Doublette – Nachladen – Doublette', cat: 'reload', lv: 2, src: 'Ben Stoeger („Four Aces“)', dist: '7–10 yd (6–9 m)', tgt: '1 IPSC-Scheibe', start: 'Holster, Hände entspannt', shots: 4, reps: 6, min: 8,
+      steps: ['Ziehen, 2 Schuss.', 'Nachladen.', '2 Schuss.'], par: 'Eigene Bestzeit, alle in A.', focus: 'Misst Ziehen und Nachladen zugleich.', timer: 1, tags: ['IPSC'] },
+    /* ---------- Einhändig ---------- */
+    { id: 'sho', n: 'Nur starke Hand', cat: 'hand', lv: 2, src: 'Übliche Übung, bei Christian Sailer fester Abschluss jedes Trainings', dist: '7 yd (6,4 m)', tgt: '1 IPSC-Scheibe', start: 'Bereit', shots: 5, reps: 4, min: 8,
+      steps: ['Waffe nur in der starken Hand, 5 Schuss.', 'Sailer legt 3–4 Magazine für einhändiges Schießen an das Ende jedes Trainings.'],
+      par: '5 Schuss in A in 5 s.', focus: 'Fester Griff, Handgelenk gesperrt. Einhändig entscheidet im Match oft über Platzierungen.', timer: 1, tags: ['IPSC'] },
+    { id: 'who', n: 'Nur schwache Hand', cat: 'hand', lv: 2, src: 'Übliche Übung, bei Christian Sailer fester Abschluss', dist: '5–7 m', tgt: '1 IPSC-Scheibe', start: 'Bereit, Waffe in der schwachen Hand', shots: 5, reps: 4, min: 8,
+      steps: ['Waffe in die schwache Hand übergeben.', '5 Schuss in A.'], par: 'Erst sauber, dann Zeit messen.', focus: 'Der Treffpunkt wandert oft zur Seite: früh merken und Griff anpassen.', timer: 1, tags: ['IPSC'] },
+    /* ---------- Bewegung & Positionen ---------- */
+    { id: 'positions', n: 'Positionswechsel mit Abgang', cat: 'move', lv: 2, src: 'Prinzip „Easy Exit / Hard Exit“ nach Ben Stoeger, Aufbau eigen', dist: '7–12 m', tgt: '3 Scheiben, 2 Schießpositionen 4–5 m auseinander', start: 'Position A, Holster', shots: 12, reps: 4, min: 12,
+      steps: ['Von A je 2 Schuss auf alle Scheiben.', 'Hard Exit: nach dem letzten Schuss sofort explosiv los.', 'In B schussbereit ankommen, je 2 Schuss.', 'Easy Exit: beim Verlassen von A schon schießen, wenn die Scheiben nah sind.'],
+      par: 'Eigene Bestzeit, Treffer zählen mit.', focus: 'Die Zeit liegt im Ein- und Aussteigen der Position, nicht im Laufen dazwischen.', timer: 1, tags: ['IPSC'] },
+    { id: 'kneel', n: 'Knien und Liegen', cat: 'move', lv: 2, src: 'Übliche IPSC-Grundtechnik', dist: '10–15 m', tgt: '2 Scheiben, eine teilweise verdeckt', start: 'Stehend, Holster', shots: 4, reps: 4, min: 10,
+      steps: ['Ziehen beim Abknien, 2 Schuss je Scheibe.', 'Variante: liegend unter einer Barrikade.'], par: 'Eigene Bestzeit.', focus: 'Waffe zeigt beim Abknien sicher nach vorn, Finger aus dem Abzug.', timer: 1, tags: ['IPSC'] },
+    { id: 'coldstart', n: 'Kaltstart wie im Match (nach Christian Sailer)', cat: 'move', lv: 2, src: 'Christian Sailer, IPSC-Weltmeister 2022', dist: 'nach Aufbau', tgt: 'Kleine Stage mit 2–3 Positionen', start: 'Wie im Match', shots: 16, reps: 1, min: 10,
+      steps: ['Ablauf planen, im Kopf durchgehen, abgehen wie im Match.', 'Genau einmal schießen.', 'Auswerten: Kam der Griff richtig aus dem Holster? Fanden die Augen die Mitte jedes Ziels? Lief der Plan unbewusst? Wo dachtest du, gingen die Schüsse hin, wo sind sie?'],
+      par: 'Ein Lauf. Was nicht klappt, wird Thema des nächsten Trainings.', focus: 'Sailer behandelt die erste Stage des Tages immer wie im Wettkampf.', timer: 1, tags: ['IPSC'] },
+    /* ---------- Standards & Tests ---------- */
+    { id: 'dottorture', n: 'Dot Torture', cat: 'test', lv: 2, src: 'David Blinder', dist: '3 yd (2,7 m), dann 5 und 7 yd', tgt: '10 Punkte je 2 Zoll (5 cm) Durchmesser', start: 'Holster', shots: 50, reps: 1, min: 25,
+      steps: ['Punkt 1: 5 Schuss langsam.', 'Punkt 2: ziehen, 1 Schuss, 5-mal.', 'Punkte 3 und 4: ziehen, je 1 Schuss auf 3 und 4, 4-mal.', 'Punkt 5: ziehen, 5 Schuss nur starke Hand.', 'Punkte 6 und 7: ziehen, je 2 Schuss auf 6 und 7, 4-mal.', 'Punkt 8: aus der Bereithaltung 5 Schuss nur schwache Hand.', 'Punkte 9 und 10: ziehen, 1 Schuss auf 9, Nachladen, 1 Schuss auf 10, 3-mal.'],
+      par: 'Keine Zeit. Bestanden nur mit 50 von 50 in den Punkten, dann weiter nach hinten.', focus: 'Lauter kleine Aufgaben, bei denen die Konzentration nachlässt. Ideal mit einer 50er-Packung.', tags: [] },
+    { id: 'fast', n: 'F.A.S.T.', cat: 'test', lv: 2, src: 'Todd Louis Green', dist: '7 yd (6,4 m)', tgt: 'Kopf: Karte 3 × 5 Zoll (8 × 13 cm), Körper: Kreis 8 Zoll (20 cm)', start: 'Holster (im Original verdeckt getragen)', shots: 6, reps: 2, min: 6,
+      steps: ['Ziehen, 2 Schuss in die kleine Karte.', 'Nachladen aus der offenen Waffe.', '4 Schuss in den Kreis.'],
+      par: 'Sauber: unter 10 s Mittelstufe, unter 7 s fortgeschritten, unter 5 s Experte.', focus: 'Präzision, Ziehen und Nachladen unter Druck.', timer: 1, tags: [] },
+    { id: 'mozambique', n: 'Mozambique (2 + 1)', cat: 'test', lv: 1, src: 'Jeff Cooper', dist: '7 yd (6,4 m)', tgt: '1 Scheibe mit Kopfzone', start: 'Holster', shots: 3, reps: 6, min: 6,
+      steps: ['2 Schuss Körper, 1 Schuss Kopf.'], par: 'Solide 2,5–4,0 s, Spitze unter 1,5 s.', focus: 'Gang wechseln zwischen großem und kleinem Ziel.', timer: 1, tags: [] },
+    { id: 'walkback', n: 'Rückwärts-Leiter', cat: 'test', lv: 1, src: 'Übliche Standübung', dist: '3 bis 25 m', tgt: '1 IPSC-Scheibe oder A-Zone', start: 'Bereit', shots: 2, reps: 8, min: 10,
+      steps: ['2 Schuss auf 3 m.', 'Nach jedem sauberen Paar ein paar Meter zurück.', 'Die weiteste Entfernung mit allen Treffern in A notieren.'], par: 'Ohne Zeit. Ziel: die Entfernung wächst über die Wochen.', focus: 'Zeigt, ab wann die Präzision bricht.', tags: [] },
+    /* ---------- BDS ---------- */
+    { id: 'bds_prec', n: 'BDS 25 m Präzision (Simulation)', cat: 'bds', lv: 1, src: 'BDS Sporthandbuch Kurzwaffe', dist: '25 m', tgt: 'BDS-Kurzwaffenscheibe', start: 'Stehend frei', shots: 20, reps: 1, min: 15,
+      steps: ['Probe: 3 Minuten, beliebig viele Schüsse auf eine Probescheibe.', 'Serie 1: 10 Schuss in 5 Minuten.', 'Serie 2: 10 Schuss in 5 Minuten.'],
+      par: 'Ringe zählen, Schnitt je Schuss notieren. Mit der Scheibenauswertung der App direkt fotografieren.',
+      focus: 'Jeder Schuss ein eigener Ablauf: Atmung, Visier, Abzug, Nachhalten. Lieber absetzen als einen schlechten Schuss erzwingen.', tags: ['BDS'] },
+    { id: 'bds_int', n: 'BDS Intervall (3/7 s)', cat: 'bds', lv: 2, src: 'BDS Sporthandbuch Kurzwaffe, 25 m Kombi', dist: '25 m', tgt: 'BDS-25m-Intervallscheibe', start: 'Arm mit der Waffe auf 45° gesenkt', shots: 5, reps: 2, min: 8,
+      steps: ['Fünfmal: 3 s Schießzeit für genau einen Schuss, dann 7 s Pause.', 'Zwischen den Schüssen Arm wieder auf 45°.', 'Ohne Drehanlage: Timer mit Par 3 s, Partner gibt das Startsignal alle 10 s.'],
+      par: 'Ein Schuss je Fenster, Treffer zählen.', focus: 'Anschlag immer gleich: anheben, Punkt fällt ins Ziel, ein Abzug.', timer: 1, tags: ['BDS'] },
+    { id: 'bds_zeit', n: 'BDS Zeitserie (20 s und 10 s)', cat: 'bds', lv: 2, src: 'BDS Sporthandbuch Kurzwaffe, 25 m Kombi', dist: '25 m', tgt: 'BDS-25m-Intervallscheibe', start: 'Arm mit der Waffe auf 45° gesenkt', shots: 5, reps: 2, min: 6,
+      steps: ['5 Schuss in 20 s.', 'Danach 5 Schuss in 10 s.'], par: 'Alle Treffer innerhalb der Zeit, Ringe zählen.', focus: 'Rhythmus statt Hektik: Bei 10 s bleiben 2 s je Schuss.', timer: 1, tags: ['BDS'] },
+    { id: 'bds_fall', n: 'Fallscheiben-Lauf', cat: 'bds', lv: 1, src: 'Nach dem BDS-Fallscheibenschießen', dist: '25 m (Training auch näher)', tgt: '5 Fallplatten nebeneinander', start: 'Arm mit der Waffe auf 45° gesenkt', shots: 5, reps: 6, min: 12,
+      steps: ['Auf das Startsignal alle 5 Platten umlegen.', 'Zeit bis zur letzten Platte notieren.', 'Je stehen gelassene Platte 10 s Strafzeit.'],
+      par: 'Eigene Bestzeit ohne Strafzeit. Fehlschüsse kosten mehr als Tempo bringt.', focus: 'Blick springt vor der Waffe zur nächsten Platte. Gleichmäßiger Rhythmus statt Hetzen.', timer: 1, tags: ['BDS'] },
+    /* ---------- Trocken ---------- */
+    { id: 'sailerwarm', n: 'Trocken-Aufwärmen (nach Christian Sailer)', cat: 'dry', lv: 1, dry: 1, src: 'Christian Sailer, IPSC-Weltmeister 2022', dist: 'Sicherheitsbereich am Stand', tgt: 'Punkte an Wand oder Wall', start: 'Waffe entladen', shots: 0, reps: 1, min: 10,
+      steps: ['Leicht dehnen: Kniebeugen, Arm- und Hüftkreisen, Ausfallschritte mit Drehung.', 'Griff aufbauen ohne Ziehen, Abzug kräftig durchziehen: Bleibt das Visier mittig?', 'Ziehen dazunehmen, Griff aus dem Holster richtig?', 'Zielwechsel: in jedem Ziel eine Stelle anschauen und warten, bis Punkt oder Korn ruhig ist.', 'Kein Rekordversuch, nur Abläufe wecken.'],
+      par: 'Fertig, wenn sich Ziehen, Zielwechsel und Abzug sicher anfühlen.', focus: 'Sailer beginnt jedes Training so, bevor ein scharfer Schuss fällt.', tags: ['IPSC'] },
+    { id: 'jjfour', n: 'Die vier Säulen trocken (nach JJ Racaza)', cat: 'dry', lv: 2, dry: 1, src: 'JJ Racaza', dist: 'beliebig, Ziele unterschiedlich weit', tgt: '3–4 kleine Ziele an der Wand', start: 'Holster, Waffe entladen', shots: 0, reps: 1, min: 15,
+      steps: ['Ziehen: erst im Stand, dann in eine neue Position.', 'Zielwechsel: ungleich verteilte Ziele, Waffe schnell ins nächste, ruhiges Bild.', 'Nachladen: erst ein Ziel, dann mehrere, dann mit Wechsel zwischen Stehen, Knien, Liegen.', 'Einhändig: mit der starken Hand ziehen, an die schwache übergeben, weite Wechsel.'],
+      par: 'Langsam beginnen, glatt werden, dann Tempo.', focus: 'Racaza: Ohne Ruhe nach dem letzten Abzug (Nachhalten) lernt man falsch.', tags: ['IPSC'] },
+    { id: 'egdry', n: 'Trockentraining 15 Minuten (nach Eric Grauffel)', cat: 'dry', lv: 2, dry: 1, src: 'Eric Grauffel', dist: 'beliebig', tgt: 'Kleine Ziele an der Wand', start: 'Waffe entladen', shots: 0, reps: 1, min: 15,
+      steps: ['Nur wenn kein Stand möglich ist, dann 10–15 Minuten.', 'Alles mischen: Bewegung, Nachladen, Handwechsel.', 'Konzentriert bleiben: lieber kurz und wach als lang und stumpf.'],
+      par: 'Keine Zielzeit, Grauffel nutzt im Training keine Par-Zeiten.', focus: 'Keine feste Routine, jedes Mal anders, damit der Kopf mitarbeitet.', tags: ['IPSC'] }
+  ];
+  /* p: Pläne. Blöcke: { d: Übung, reps, min } oder freier Block { t, shots, min, note } */
+  const TL_PLANS = [
+    { id: 'p_ipsc60', n: 'IPSC Grundlagen', lv: 1, src: 'Aufbau nach Christian Sailers Struktur', desc: 'Aufwärmen, Kaltstart, Grundlagen-Check, zwei Schwerpunkte, einhändiger Abschluss.',
+      blocks: [{ d: 'sailerwarm', reps: 1, min: 8 }, { d: 'elprez', reps: 1, min: 4, note: 'Als Kaltstart: einmal, wie im Match.' }, { d: 'doubles', reps: 12, min: 12, note: '4 Doubletten je 7, 15 und 25 m.' }, { d: 'bill', reps: 3, min: 6 }, { d: 'blake', reps: 4, min: 8 }, { d: 'accel', reps: 2, min: 8 }, { d: 'sho', reps: 2, min: 5 }, { d: 'who', reps: 2, min: 5 }, { t: 'Notizen ins Trainingsbuch', shots: 0, min: 4, note: 'Was geübt, Schusszahl, Thema fürs nächste Mal (wie Sailer).' }] },
+    { id: 'p_speed60', n: 'Tempo und Zielwechsel', lv: 2, src: 'Drills von Ben Stoeger, Abschluss nach Eric Grauffel', desc: 'Schnell umschalten zwischen nah und weit, freie Reihenfolgen statt Auswendiglernen.',
+      blocks: [{ d: 'sailerwarm', reps: 1, min: 6 }, { d: 'doubles', reps: 6, min: 6 }, { d: 'blake', reps: 6, min: 10 }, { d: 'changeup', reps: 5, min: 8 }, { d: 'accel', reps: 3, min: 10 }, { d: 'eg4', reps: 2, min: 12, note: 'Scharf mit je 2 Schuss pro Ziel, jedes Mal neue Reihenfolge.' }, { d: 'sho', reps: 2, min: 5 }] },
+    { id: 'p_bds60', n: 'BDS 25 m Präzision und Kombi', lv: 1, src: 'Ablauf nach BDS-Sporthandbuch, Grundübungen klassisch', desc: 'Abzug sauber machen, dann die Wettkampfserien unter Zeit.',
+      blocks: [{ d: 'wall', reps: 20, min: 5 }, { d: 'group', reps: 3, min: 10, note: 'Auf 15 und 25 m.' }, { d: 'balldummy', reps: 1, min: 7 }, { d: 'bds_prec', reps: 1, min: 15 }, { d: 'bds_int', reps: 2, min: 8 }, { d: 'bds_zeit', reps: 2, min: 6 }, { t: 'Scheiben fotografieren und auswerten', shots: 0, min: 5 }] },
+    { id: 'p_dot', n: 'Dot Torture plus', lv: 1, src: 'David Blinder, Ergänzungen klassisch', desc: 'Eine 50er-Packung Präzision unter wechselnden Aufgaben, danach zwei Standards.',
+      blocks: [{ d: 'wall', reps: 20, min: 5 }, { d: 'dottorture', reps: 1, min: 25 }, { d: 'fivebyfive', reps: 2, min: 6 }, { d: 'mozambique', reps: 3, min: 5 }] },
+    { id: 'p_fall45', n: 'Fallscheibe', lv: 1, src: 'Nach BDS-Fallscheibenschießen', desc: 'Erster Schuss, Rhythmus auf Stahl, Wettkampfläufe.',
+      blocks: [{ d: 'wall', reps: 20, min: 4 }, { d: 'firstshot', reps: 8, min: 8, note: 'Aus 45°-Haltung statt Holster.' }, { d: 'doubles', reps: 6, min: 6, note: 'Auf Papier, Rhythmus finden.' }, { d: 'bds_fall', reps: 8, min: 20 }, { t: 'Zeiten in die App übernehmen', shots: 0, min: 4 }] },
+    { id: 'p_dry15', n: 'Trockentraining kurz', lv: 1, dry: 1, src: 'Nach JJ Racaza und Eric Grauffel', desc: 'Kurz und konzentriert, zu Hause ohne Munition.',
+      blocks: [{ d: 'jjindex', reps: 10, min: 3 }, { d: 'jjdraw', reps: 20, min: 5 }, { d: 'jjfour', reps: 1, min: 7 }] }
+  ];
+
+  /* ================= Trainingsbibliothek: Ansicht, Pläne, eigene Übungen ================= */
+  const tlByN = (a, b) => String(a.n || '').localeCompare(String(b.n || ''), 'de');
+  const tlCatName = (k) => (TL_CATS.find((c) => c[0] === k) || TL_CATS[TL_CATS.length - 1])[1];
+  const tlShort = (n) => String(n || '').split(' (')[0].trim();
+  function tlDrill(id) { return TL_DRILLS.find((d) => d.id === id) || (G(id) && G(id).t === 'tdr' ? G(id) : null); }
+  function tlPlan(id) { return TL_PLANS.find((p) => p.id === id) || (G(id) && G(id).t === 'tpl' ? G(id) : null); }
+  const tlOwn = (x) => !!(x && x.t);
+  function tlAllDrills() { return TL_DRILLS.concat(live('tdr').sort(tlByN)); }
+  function tlAllPlans() { return live('tpl').sort(tlByN).concat(TL_PLANS); }
+  const tlSteps = (d) => (Array.isArray(d.steps) ? d.steps : String(d.steps || '').split('\n')).map((x) => String(x).trim()).filter(Boolean);
+  /* Schuss und Minuten eines Blocks bzw. Plans */
+  function tlBlock(b) {
+    const d = b.d ? tlDrill(b.d) : null, reps = Math.max(1, +b.reps || 1);
+    if (d) return { name: d.n, d, reps, shots: (+d.shots || 0) * reps, per: +d.shots || 0, min: +b.min || (+d.min || 0), note: b.note || '', dry: !!d.dry };
+    return { name: b.t || (b.d ? 'Gelöschte Übung' : 'Freier Block'), d: null, reps: 1, shots: +b.shots || 0, per: +b.shots || 0, min: +b.min || 0, note: b.note || '', dry: !(+b.shots > 0) };
+  }
+  function tlTotals(p) {
+    const bl = (Array.isArray(p.blocks) ? p.blocks : []).map(tlBlock);
+    const shots = sum(bl, (x) => x.shots), min = sum(bl, (x) => x.min);
+    return { bl, shots, min, perHour: min > 0 ? (shots / min) * 60 : null };
+  }
+  /* Bestzeit aus den Timer-Läufen, wenn ein Lauf so heißt wie die Übung */
+  function tlBest(d) {
+    if (!d || !d.timer) return null;
+    const ks = [drillKey(d.n), drillKey(tlShort(d.n))];
+    const ds = perfData().drills.filter((x) => ks.indexOf(x.k) >= 0 && x.best);
+    if (!ds.length) return null;
+    return ds.sort((a, b) => a.best.t - b.best.t)[0];
+  }
+  const tlLvDots = (lv) => '<span class="tl-lv" aria-label="' + esc(TL_LV[lv] || '') + '">' + [1, 2, 3].map((i) => '<i class="' + (i <= lv ? 'on' : '') + '"></i>').join('') + '</span>';
+  function tlDrillRow(d) {
+    const best = tlBest(d);
+    const sub = [d.dry ? 'trocken' : plural(+d.shots || 0, 'Schuss', 'Schuss'), d.dist, tlShort(d.src)].filter(Boolean).join(' · ');
+    return '<button type="button" class="row" data-act="tlDrill:' + esc(d.id) + '"><span class="ico' + (d.dry ? '' : ' acc') + '">' + (d.dry ? I.timer : I.target) + '</span><div class="main"><div class="t">' + esc(d.n) + '</div><div class="s">' + esc(sub) + '</div></div>' +
+      '<div class="end">' + (best ? '<div class="v">' + secs(best.best.t) + '</div><div class="vs">Bestzeit</div>' : tlLvDots(+d.lv || 1)) + '</div>' + I.chev + '</button>';
+  }
+  function tlPlanRow(p) {
+    const t = tlTotals(p);
+    return '<button type="button" class="row" data-act="tlPlan:' + esc(p.id) + '"><span class="ico acc">' + I.doc + '</span><div class="main"><div class="t">' + esc(p.n) + '</div><div class="s">' + esc([t.shots ? '≈ ' + plural(t.shots, 'Schuss', 'Schuss') : 'trocken', n0(t.min) + ' min', tlOwn(p) ? 'eigener Plan' : tlShort(p.src)].filter(Boolean).join(' · ')) + '</div></div>' +
+      '<div class="end">' + (t.perHour != null && t.shots ? '<div class="v">' + n0(t.perHour) + '</div><div class="vs">Schuss/Std.</div>' : '<div class="vs">trocken</div>') + '</div>' + I.chev + '</button>';
+  }
+  function libView() {
+    const seg = UI.libSeg === 'drills' ? 'drills' : 'plans';
+    let h = '<div class="hscroll" style="margin-top:14px">' + [['plans', 'Trainingspläne'], ['drills', 'Übungen']].map((x) => '<button type="button" class="fchip" aria-pressed="' + (seg === x[0]) + '" data-act="libSeg:' + x[0] + '">' + x[1] + '</button>').join('') + '</div>';
+    if (seg === 'plans') {
+      const own = live('tpl').sort(tlByN);
+      if (own.length) h += sec('Eigene Pläne') + '<div class="group">' + own.map(tlPlanRow).join('') + '</div>';
+      h += sec('Vorlagen') + '<div class="group">' + TL_PLANS.map(tlPlanRow).join('') + '</div>';
+      h += '<div class="btns"><button type="button" class="btn" data-act="tlPlanNew">' + I.plus + ' Eigener Plan</button><button type="button" class="btn tint" data-act="libSeg:drills">Zu den Übungen</button></div>';
+      h += note('Schuss und Minuten sind Richtwerte inklusive Kleben und Magazine laden. Ein Plan lässt sich als Termin übernehmen, die Schusszahl wird dabei vorgeschlagen.');
+      return h;
+    }
+    const cat = UI.libCat || 'all';
+    const all = tlAllDrills();
+    const cats = TL_CATS.filter((c) => all.some((d) => (d.cat || 'own') === c[0]));
+    h += '<div class="hscroll" style="margin-top:8px">' + [['all', 'Alle']].concat(cats).map((c) => '<button type="button" class="fchip" aria-pressed="' + (cat === c[0]) + '" data-act="libCat:' + c[0] + '">' + esc(c[1]) + '</button>').join('') + '</div>';
+    cats.filter((c) => cat === 'all' || cat === c[0]).forEach((c) => {
+      const ds = all.filter((d) => (d.cat || 'own') === c[0]);
+      h += sec(c[1], '<span class="meta">' + ds.length + '</span>') + '<div class="group">' + ds.map(tlDrillRow).join('') + '</div>';
+    });
+    h += '<div class="btns one"><button type="button" class="btn tint" data-act="tlDrillNew">' + I.plus + ' Eigene Übung</button></div>';
+    h += note('In eigenen Worten nach öffentlich beschriebenen Drills und Aussagen der Schützen. Richtzeiten aus US-Quellen gelten für Yards (1 yd = 0,91 m). Nennst du einen Timer-Lauf so wie die Übung, zeigt die Bibliothek deine Bestzeit.');
+    return h;
+  }
+  function tlSesNotes(name, blocks) {
+    return 'Training: ' + name + '\n' + blocks.map((b, i) => (i + 1) + '. ' + tlShort(b.name) + (b.d ? ' – ' + b.reps + '×' + (b.per ? ' ' + b.per + ' Schuss' : '') : '') + (b.min ? ' (' + n0(b.min) + ' min)' : '')).join('\n');
+  }
+  function showDrill(id) {
+    openSheet({
+      title: 'Übung', live: true,
+      right: { label: tlOwn(tlDrill(id)) ? 'Bearbeiten' : 'Anpassen', fn: () => tlDrillMenu(id) },
+      render: (e) => {
+        const d = tlDrill(id);
+        if (!d) { gone(e); return ''; }
+        const best = tlBest(d), steps = tlSteps(d);
+        let h = '<div class="sheet-title"><h3>' + esc(d.n) + '</h3><p>' + esc([tlCatName(d.cat || 'own'), TL_LV[+d.lv || 1], d.src ? 'nach ' + d.src : ''].filter(Boolean).join(' · ')) + '</p></div>';
+        h += '<div class="tiles"><div class="tile"><b>' + (d.dry ? '–' : n0(+d.shots || 0)) + '</b><span>' + (d.dry ? 'trocken' : 'Schuss je Durchgang') + '</span></div><div class="tile"><b>' + n0(+d.reps || 1) + '</b><span>Durchgänge</span></div><div class="tile"><b>' + (d.dry ? n0(+d.min || 0) + ' min' : n0((+d.shots || 0) * (+d.reps || 1))) + '</b><span>' + (d.dry ? 'Dauer' : 'Schuss gesamt') + '</span></div></div>';
+        const kv = [['Entfernung', d.dist], ['Scheiben', d.tgt], ['Start', d.start], ['Dazu nötig', d.need], ['Dauer', !d.dry && d.min ? 'etwa ' + n0(d.min) + ' min' : '']].filter((x) => x[1]);
+        if (kv.length) h += '<div class="group" style="margin-top:12px">' + kv.map((x) => '<div class="kv"><span>' + x[0] + '</span><b class="wrap-t">' + esc(x[1]) + '</b></div>').join('') + '</div>';
+        if (steps.length) h += sec('Ablauf') + '<ol class="tl-steps">' + steps.map((s) => '<li>' + esc(s) + '</li>').join('') + '</ol>';
+        if (d.par) h += sec('Ziel und Richtzeit') + '<div class="card tl-card">' + esc(d.par) + '</div>';
+        if (d.focus) h += sec('Worauf achten') + '<div class="card tl-card">' + esc(d.focus) + '</div>';
+        if (best) h += sec('Deine Bestzeit') + '<div class="group"><button type="button" class="row" data-act="' + esc(drillAct(best)) + '"><span class="ico ok">' + I.trophy + '</span><div class="main"><div class="t">' + secs(best.best.t) + '</div><div class="s">' + esc([best.name, drillGunName(best.gid), plural(best.n, 'Lauf', 'Läufe')].filter(Boolean).join(' · ')) + '</div></div>' + I.chev + '</button></div>';
+        else if (d.timer) h += note('Tipp: Nenn den Timer-Lauf „' + tlShort(d.n) + '“, dann erscheint hier deine Bestzeit.');
+        h += '<div class="btns"><button type="button" class="btn" data-act="tlDrillSes:' + esc(id) + '">' + I.plus + ' Als Termin</button><button type="button" class="btn tint" data-act="tlAddTo:' + esc(id) + '">Zu Plan hinzufügen</button></div>';
+        return h;
+      }
+    });
+  }
+  function tlDrillMenu(id) {
+    const d = tlDrill(id);
+    if (!d) return;
+    if (tlOwn(d)) return drillForm(d);
+    drillForm(null, d);
+  }
+  function showPlan(id) {
+    openSheet({
+      title: 'Trainingsplan', live: true,
+      right: { label: tlOwn(tlPlan(id)) ? 'Bearbeiten' : 'Anpassen', fn: () => { const p = tlPlan(id); if (p) planForm(tlOwn(p) ? p : null, tlOwn(p) ? null : p); } },
+      render: (e) => {
+        const p = tlPlan(id);
+        if (!p) { gone(e); return ''; }
+        const t = tlTotals(p);
+        let h = '<div class="sheet-title"><h3>' + esc(p.n) + '</h3><p>' + esc([tlOwn(p) ? 'Eigener Plan' : 'Vorlage', p.src].filter(Boolean).join(' · ')) + '</p></div>';
+        h += '<div class="tiles"><div class="tile"><b>≈ ' + n0(t.shots) + '</b><span>Schuss</span></div><div class="tile"><b>' + n0(t.min) + '</b><span>Minuten</span></div><div class="tile"><b>' + (t.perHour != null && t.shots ? n0(t.perHour) : '–') + '</b><span>Schuss je Stunde</span></div></div>';
+        if (p.desc) h += '<p class="tl-desc">' + esc(p.desc) + '</p>';
+        h += sec('Ablauf') + '<div class="group">' + t.bl.map((b, i) => {
+          const raw = p.blocks[i];
+          const sub = b.d ? (b.dry ? 'trocken · ' + n0(b.min) + ' min' : b.reps + ' × ' + b.per + ' = ' + plural(b.shots, 'Schuss', 'Schuss') + ' · ' + n0(b.min) + ' min') : [b.shots ? plural(b.shots, 'Schuss', 'Schuss') : '', b.min ? n0(b.min) + ' min' : ''].filter(Boolean).join(' · ');
+          const inner = '<span class="tl-num">' + (i + 1) + '</span><div class="main"><div class="t">' + esc(b.name) + '</div><div class="s wrap-t">' + esc(sub) + (b.note ? '<br>' + esc(b.note) : '') + '</div></div>';
+          return b.d ? '<button type="button" class="row" data-act="tlDrill:' + esc(raw.d) + '">' + inner + I.chev + '</button>' : '<div class="row">' + inner + '</div>';
+        }).join('') + '</div>';
+        h += '<div class="btns one"><button type="button" class="btn" data-act="tlPlanSes:' + esc(id) + '">' + I.plus + ' Termin mit diesem Plan anlegen</button></div>';
+        h += note(tlOwn(p) ? 'Schusszahl und Dauer rechnet die App aus den Übungen.' : 'Vorlagen bleiben unverändert. „Anpassen“ legt eine eigene Kopie an, die du frei ändern kannst.');
+        if (tlOwn(p)) h += '<div class="btns one"><button type="button" class="btn tint" data-act="tlPlanCopy:' + esc(id) + '">Kopie anlegen</button></div>';
+        return h;
+      }
+    });
+  }
+  /* Termin aus Plan oder Übung: Notiz mit Ablauf, Schusszahl als Vorschlag */
+  function tlStartSes(name, blocks, planId) {
+    const shots = sum(blocks, (b) => b.shots);
+    closeAllSheets();
+    sesForm(null, { notes: tlSesNotes(name, blocks), plan: planId || '', rounds: shots || null });
+  }
+  function drillForm(d, copy) {
+    const isNew = !d;
+    const src = d || copy || {};
+    const vals = Object.assign({}, src, { steps: tlSteps(src).join('\n'), dry: !!src.dry, timer: src.timer == null ? true : !!src.timer, cat: src.cat || 'own', n: copy ? src.n + ' (eigene)' : src.n || '' });
+    openForm({
+      title: isNew ? (copy ? 'Übung anpassen' : 'Eigene Übung') : 'Übung bearbeiten',
+      sections: [
+        { fields: [{ k: 'n', l: 'Name', req: 1, ph: 'z. B. Doubles auf 15 m' }, { k: 'cat', l: 'Bereich', type: 'select', opts: TL_CATS.map((c) => [c[0], c[1]]) }, { k: 'lv', l: 'Stufe', type: 'seg', opts: [['1', 'Einsteiger'], ['2', 'Fortgeschr.'], ['3', 'Wettkampf']] }] },
+        { h: 'Aufbau', fields: [{ k: 'dist', l: 'Entfernung', ph: 'z. B. 10 m' }, { k: 'tgt', l: 'Scheiben', ph: 'z. B. 3 IPSC-Scheiben, 1 m auseinander' }, { k: 'start', l: 'Start', ph: 'z. B. Holster, Hände entspannt' }, { k: 'dry', l: 'Trockenübung', type: 'toggle', hint: 'Ohne Munition' }] },
+        { h: 'Umfang', fields: [{ k: 'shots', l: 'Schuss je Durchgang', type: 'int', min: 0 }, { k: 'reps', l: 'Durchgänge', type: 'int', min: 1 }, { k: 'min', l: 'Dauer', type: 'int', min: 0, unit: 'min' }] },
+        { h: 'Beschreibung', fields: [{ k: 'steps', l: 'Ablauf', type: 'textarea', rows: 5, hint: 'Ein Schritt pro Zeile.' }, { k: 'par', l: 'Ziel und Richtzeit', type: 'textarea', rows: 2 }, { k: 'focus', l: 'Worauf achten', type: 'textarea', rows: 2 }, { k: 'src', l: 'Quelle', ph: 'z. B. Trainer, Buch, Video' }, { k: 'timer', l: 'Mit Timer messen', type: 'toggle', hint: 'Zeigt die Bestzeit, wenn ein Timer-Lauf so heißt.' }] }
+      ],
+      values: Object.assign(vals, { lv: String(src.lv || 1) }),
+      onDelete: isNew ? null : () => removeRec(d.id, 'Übung gelöscht'),
+      deleteLabel: 'Übung löschen',
+      onSave(v) {
+        const rec = Object.assign(isNew ? { t: 'tdr' } : clone(d), { n: v.n, cat: v.cat || 'own', lv: +v.lv || 1, dist: v.dist, tgt: v.tgt, start: v.start, dry: v.dry ? 1 : 0, shots: v.dry ? 0 : v.shots || 0, reps: v.reps || 1, min: v.min || 0, steps: tlSteps(v), par: v.par, focus: v.focus, src: v.src, timer: v.timer ? 1 : 0 });
+        return save(rec).then((r) => { toast('Übung gespeichert'); if (isNew) showDrill(r.id); });
+      }
+    });
+  }
+  /* Plan bearbeiten: Blöcke aus Übungen oder frei, mit Durchgängen und Minuten */
+  function planForm(p, copy) {
+    const isNew = !p;
+    const src = p || copy || {};
+    let blocks = clone(Array.isArray(src.blocks) ? src.blocks : []);
+    if (!blocks.length) blocks = [{ d: 'sailerwarm', reps: 1, min: 8 }];
+    const drillOpts = () => [['', '– freier Block –']].concat(tlAllDrills().map((d) => [d.id, d.n]));
+    openForm({
+      title: isNew ? (copy ? 'Plan anpassen' : 'Eigener Plan') : 'Plan bearbeiten',
+      sections: [
+        { fields: [{ k: 'n', l: 'Name', req: 1, ph: 'z. B. Montagstraining 60 min' }, { k: 'desc', l: 'Beschreibung', type: 'textarea', rows: 2, ph: 'Schwerpunkt, Ziel' }] },
+        { h: 'Ablauf', html: '<div data-blocks></div><div class="fld"><button type="button" class="btn sm tint" data-badd>' + I.plus + ' Block hinzufügen</button></div>' }
+      ],
+      tail: '<div class="calc" data-pcalc></div>',
+      values: { n: copy ? src.n + ' (eigene)' : src.n || '', desc: src.desc || '' },
+      onDelete: isNew ? null : () => removeRec(p.id, 'Plan gelöscht'),
+      deleteLabel: 'Plan löschen',
+      mount(root) {
+        const host = root.querySelector('[data-blocks]'), calc = root.querySelector('[data-pcalc]');
+        const draw = () => {
+          host.innerHTML = blocks.map((b, i) => '<div class="tl-blk" data-bi="' + i + '"><div class="tl-blk-h"><span class="tl-num">' + (i + 1) + '</span><select data-bk="d">' + optsHTML(drillOpts(), b.d || '') + '</select></div>' +
+            (b.d ? '' : '<input type="text" data-bk="t" placeholder="Bezeichnung, z. B. Pause, Scheiben kleben" value="' + esc(b.t || '') + '">') +
+            '<div class="tl-blk-n">' + (b.d ? '<label>Durchgänge<input type="text" inputmode="numeric" data-bk="reps" value="' + esc(fmtIn(b.reps || 1)) + '"></label>' : '<label>Schuss<input type="text" inputmode="numeric" data-bk="shots" value="' + esc(fmtIn(b.shots || 0)) + '"></label>') +
+            '<label>Minuten<input type="text" inputmode="decimal" data-bk="min" value="' + esc(fmtIn(b.min || 0)) + '"></label></div>' +
+            '<input type="text" data-bk="note" placeholder="Notiz (optional)" value="' + esc(b.note || '') + '">' +
+            '<div class="tl-blk-a"><button type="button" class="link" data-bup' + (i ? '' : ' disabled') + '>Nach oben</button><button type="button" class="link danger" data-bdel>Entfernen</button></div></div>').join('');
+          upd();
+        };
+        const upd = () => {
+          const t = tlTotals({ blocks });
+          calc.innerHTML = '<div><span>Schuss</span><b>≈ ' + n0(t.shots) + '</b></div><div><span>Dauer</span><b>' + n0(t.min) + ' min</b></div><div><span>Schuss je Stunde</span><b>' + (t.perHour != null && t.shots ? n0(t.perHour) : '–') + '</b></div>';
+        };
+        host.addEventListener('change', (ev) => {
+          const el = ev.target.closest('[data-bk]'), bi = ev.target.closest('[data-bi]');
+          if (!el || !bi) return;
+          const b = blocks[+bi.dataset.bi], k = el.dataset.bk;
+          if (k === 'd') { const d = tlDrill(el.value); b.d = el.value; if (d) { b.reps = +d.reps || 1; b.min = +d.min || 0; delete b.t; delete b.shots; } draw(); return; }
+          b[k] = ['reps', 'shots', 'min'].indexOf(k) >= 0 ? (Number.isNaN(parseNum(el.value)) ? 0 : parseNum(el.value) || 0) : el.value;
+          upd();
+        });
+        host.addEventListener('input', (ev) => {
+          const el = ev.target.closest('[data-bk]'), bi = ev.target.closest('[data-bi]');
+          if (!el || !bi || el.tagName === 'SELECT') return;
+          const b = blocks[+bi.dataset.bi], k = el.dataset.bk;
+          b[k] = ['reps', 'shots', 'min'].indexOf(k) >= 0 ? (Number.isNaN(parseNum(el.value)) ? 0 : parseNum(el.value) || 0) : el.value;
+          upd();
+        });
+        root.addEventListener('click', (ev) => {
+          if (ev.target.closest('[data-badd]')) { blocks.push({ d: '', t: '', shots: 0, min: 5 }); draw(); return; }
+          const bi = ev.target.closest('[data-bi]');
+          if (!bi) return;
+          const i = +bi.dataset.bi;
+          if (ev.target.closest('[data-bdel]')) { blocks.splice(i, 1); draw(); }
+          else if (ev.target.closest('[data-bup]') && i > 0) { const x = blocks[i]; blocks[i] = blocks[i - 1]; blocks[i - 1] = x; draw(); }
+        });
+        draw();
+      },
+      onSave(v) {
+        const clean = blocks.map((b) => (b.d ? { d: b.d, reps: Math.max(1, Math.round(+b.reps || 1)), min: +b.min || 0, note: String(b.note || '').trim() } : { t: String(b.t || '').trim() || 'Freier Block', shots: Math.max(0, Math.round(+b.shots || 0)), min: +b.min || 0, note: String(b.note || '').trim() }));
+        if (!clean.length) { toast('Bitte mindestens einen Block anlegen.'); return false; }
+        const rec = Object.assign(isNew ? { t: 'tpl' } : clone(p), { n: v.n, desc: v.desc, blocks: clean, src: isNew && copy ? 'Angepasst aus „' + copy.n + '“' : (p && p.src) || '' });
+        return save(rec).then((r) => { toast('Plan gespeichert'); if (isNew) showPlan(r.id); });
+      }
+    });
+  }
+  /* Übung einem eigenen Plan anhängen */
+  function tlAddTo(drillId) {
+    const d = tlDrill(drillId);
+    if (!d) return;
+    const own = live('tpl').sort(tlByN);
+    openSheet({
+      title: 'Zu Plan hinzufügen', small: true,
+      render: () => '<div class="group" style="margin-top:8px">' + own.map((p) => '<button type="button" class="row" data-tlp="' + esc(p.id) + '"><span class="ico acc">' + I.doc + '</span><div class="main"><div class="t">' + esc(p.n) + '</div><div class="s">' + esc('≈ ' + plural(tlTotals(p).shots, 'Schuss', 'Schuss')) + '</div></div>' + I.plus + '</button>').join('') +
+        '<button type="button" class="row" data-tlp="new"><span class="ico">' + I.plus + '</span><div class="main"><div class="t">Neuer Plan</div><div class="s">mit dieser Übung</div></div></button></div>',
+      mount: (root, e) => root.addEventListener('click', (ev) => {
+        const b = ev.target.closest('[data-tlp]');
+        if (!b) return;
+        closeSheet(e);
+        const blk = { d: d.id, reps: +d.reps || 1, min: +d.min || 0 };
+        if (b.dataset.tlp === 'new') { planForm(null, { n: d.n, blocks: [blk] }); return; }
+        const p = G(b.dataset.tlp);
+        if (p) save(Object.assign(clone(p), { blocks: (p.blocks || []).concat([blk]) })).then(() => toast('Zu „' + p.n + '“ hinzugefügt'));
+      })
+    });
+  }
+  function tlNewMenu() {
+    openSheet({
+      title: 'Neu in der Bibliothek', small: true,
+      render: () => '<div class="group" style="margin-top:8px"><button type="button" class="row" data-act="tlPlanNew"><span class="ico acc">' + I.doc + '</span><div class="main"><div class="t">Eigener Trainingsplan</div><div class="s">Übungen zusammenstellen, Schuss pro Stunde</div></div>' + I.chev + '</button>' +
+        '<button type="button" class="row" data-act="tlDrillNew"><span class="ico acc">' + I.target + '</span><div class="main"><div class="t">Eigene Übung</div><div class="s">Aufbau, Ablauf, Richtzeit</div></div>' + I.chev + '</button></div>'
     });
   }
 
@@ -4095,7 +5748,7 @@
       intro: '<div class="sheet-title"><h3>' + esc(k.name) + '</h3><p>' + esc(g ? 'an ' + g.name : 'nicht montiert') + '</p></div>',
       sections: [
         { fields: [{ k: 'date', l: 'Datum', type: 'date', req: 1 }, { k: 'dist', l: 'Fleckschuss-Entfernung', type: 'num', req: 1, min: 1, unit: 'm', chips: ['10', '25', '50', '100'] }] },
-        { h: 'Munition', fields: [{ k: 'aid', l: 'Munitionssorte', type: 'select', opts: ammoOpts(), missing: '– gelöschte Munition –' }, { k: 'lid', l: 'oder Ladung', type: 'select', opts: loadOpts(), missing: '– gelöschte Ladung –' }, { k: 'gr', l: 'Geschossgewicht', type: 'num', min: 0, unit: 'gr' }, { k: 'v0', l: 'v0', type: 'num', min: 0, unit: 'm/s' }] },
+        { h: 'Munition', fields: [{ k: 'aid', l: 'Munitionssorte', type: 'select', opts: ammoOpts(), missing: '– gelöschte Munition –' }, { k: 'lid', l: 'oder Ladung', type: 'select', opts: loadOpts(), missing: '– gelöschte Ladung –', hide: !RL() && !base.lid }, { k: 'gr', l: 'Geschossgewicht', type: 'num', min: 0, unit: 'gr' }, { k: 'v0', l: 'v0', type: 'num', min: 0, unit: 'm/s' }] },
         { fields: [{ k: 'note', l: 'Korrektur / Notiz', type: 'textarea', ph: 'z. B. 3 Klicks hoch, 1 rechts' }] }
       ],
       values: base,
@@ -4710,9 +6363,9 @@
       t: k.name, s: [k.cat, kitGun(k) ? kitGun(k).name : (k.cat === 'Magazin' && G(k.gid) ? G(k.gid).name : 'Teilekiste'), tokIn(k.serial) ? 'Seriennummer ' + k.serial : ''].filter(Boolean).join(' · '), act: 'showKit:' + k.id }))));
     add('Munition', I.box, titleFirst(live('ammo').filter((a) => hit([a.name, a.cal, a.kind, a.notes])).map((a) => ({
       t: a.name, s: [a.cal, n0(ammoStock(a)) + ' Schuss im Lager', nsn(a.notes, a.name + ' ' + a.cal + ' ' + a.kind)].filter(Boolean).join(' · '), act: 'showAmmo:' + a.id }))));
-    add('Komponenten', I.stack, titleFirst(live('comp').filter((c) => hit([c.name, c.cat, c.notes])).map((c) => ({
+    if (RL()) add('Komponenten', I.stack, titleFirst(live('comp').filter((c) => hit([c.name, c.cat, c.notes])).map((c) => ({
       t: c.name, s: [c.cat, n0(compStock(c)) + ' im Lager'].filter(Boolean).join(' · '), act: 'showComp:' + c.id }))));
-    add('Ladungen', I.bullet, titleFirst(live('load').filter((l) => hit([loadName(l), l.powder, l.primer, l.src, l.status, l.notes])).map((l) => ({
+    if (RL()) add('Ladungen', I.bullet, titleFirst(live('load').filter((l) => hit([loadName(l), l.powder, l.primer, l.src, l.status, l.notes])).map((l) => ({
       t: loadName(l), s: [l.powder ? l.powder + (l.charge ? ' ' + nd(l.charge, 2) + ' gr' : '') : '', l.status || 'Test', l.src, nsn(l.notes, [loadName(l), l.powder, l.primer, l.src, l.status].join(' '))].filter(Boolean).join(' · '), act: 'showLoad:' + l.id }))));
     add('Termine', I.timer, live('ses').filter((s) => hit([s.disc, s.kind, s.place, s.notes, fd(s.date), sesGuns(s).map((x) => (G(x.gid) || {}).name).join(' ')])).sort(bySesDesc).map((s) => ({
       t: s.disc || s.kind || 'Termin', s: [fd(s.date), s.place, sesGuns(s).map((x) => (G(x.gid) || {}).name).filter(Boolean).join(', '), n0(sesRounds(s)) + ' Schuss', nsn(s.notes, [s.disc, s.kind, s.place, fd(s.date), sesGuns(s).map((x) => (G(x.gid) || {}).name).join(' ')].join(' '))].filter(Boolean).join(' · '), act: 'showSes:' + s.id })));
@@ -4722,10 +6375,14 @@
       const st = chrStats(c);
       return { t: chrName(c), s: [fd(c.date), (G(c.gid) || {}).name, st.n ? nfx(st.mean, 1) + ' m/s' : ''].filter(Boolean).join(' · '), act: 'showChr:' + c.id };
     }));
+    add('Scheiben', I.target, live('tgt').filter((t) => hit([tgtTitle(t), (TGT[t.kind] || TGT.ipsc).name, fd(t.date), (G(t.gid) || {}).name, (G(t.aid) || {}).name, t.note])).sort(byDateDesc).map((t) => ({
+      t: tgtTitle(t), s: [fd(t.date), (G(t.gid) || {}).name].filter(Boolean).join(' · '), act: 'showTgt:' + t.id })));
     add('Trefferbilder', I.target, live('grp').filter((g) => hit([fd(g.date), (G(g.gid) || {}).name, (G(g.aid) || {}).name, G(g.lid) ? loadName(G(g.lid)) : '', g.notes, g.note])).sort(byDateDesc).map((g) => ({
       t: nd(g.size, 1) + ' mm auf ' + nd(g.dist, 0) + ' m', s: [fd(g.date), (G(g.gid) || {}).name, (G(g.aid) || {}).name].filter(Boolean).join(' · '), act: 'showGrp:' + g.id })));
     add('Ausgaben', I.euro, live('exp').filter((e) => hit([e.title, expCat(e.cat)[1], e.note, fd(e.date)])).sort(byDateDesc).map((e) => ({
       t: e.title || expCat(e.cat)[1], s: [fd(e.date), expCat(e.cat)[1], eur(+e.amt)].filter(Boolean).join(' · '), act: 'expEdit:' + e.id })));
+    add('Trainingspläne', I.doc, tlAllPlans().filter((p) => hit([p.n, p.desc, p.src])).map((p) => ({ t: p.n, s: '≈ ' + plural(tlTotals(p).shots, 'Schuss', 'Schuss') + ' · ' + n0(tlTotals(p).min) + ' min', act: 'tlPlan:' + p.id })));
+    add('Übungen', I.target, tlAllDrills().filter((d) => hit([d.n, d.src, d.focus, tlCatName(d.cat || 'own')])).map((d) => ({ t: d.n, s: [tlCatName(d.cat || 'own'), d.src].filter(Boolean).join(' · '), act: 'tlDrill:' + d.id })));
     add('Optik-Katalog', I.scope, optFilter({ u: 'A', t: '', b: '', q }).map((o) => ({ t: optName(o), s: optSub(o), act: 'optInfo:' + o.i })));
     add('Waffen-Katalog', I.doc, gunFilter({ k: 'A', b: '', q }).map((g) => ({ t: gunCatName(g), s: gunCatSub(g), act: 'gunCatInfo:' + g.i })));
     return G2;
@@ -4766,7 +6423,7 @@
     openForm({
       title: isNew ? 'Neue Munition' : 'Munition bearbeiten',
       sections: [
-        { fields: [{ k: 'name', l: 'Bezeichnung', req: 1, ph: 'z. B. GECO 124 gr FMJ' }, { k: 'cal', l: 'Kaliber', ph: 'z. B. 9 mm Luger', chips: calChips() }, { k: 'kind', l: 'Art', type: 'seg', opts: ['Fabrik', 'Wiederladung'] }] },
+        { fields: [{ k: 'name', l: 'Bezeichnung', req: 1, ph: 'z. B. GECO 124 gr FMJ' }, { k: 'cal', l: 'Kaliber', ph: 'z. B. 9 mm Luger', chips: calChips() }, { k: 'kind', l: 'Art', type: 'seg', opts: ['Fabrik', 'Wiederladung'], hide: !RL() && !(a && a.kind === 'Wiederladung') }] },
         { fields: [{ k: 'min', l: 'Mindestbestand', type: 'int', min: 0, unit: 'Stk', hint: 'Fällt der Bestand darunter, warnt die Übersicht.' }] }
       ].concat(isNew ? [{ h: 'Anfangsbestand', fields: [{ k: 'qty', l: 'Menge', type: 'int', min: 0, unit: 'Stk' }, { k: 'price', l: 'Preis dafür gesamt', type: 'num', min: 0, unit: '€' }], foot: 'Optional. Weitere Käufe trägst du später als Zugang ein.' }] : []),
       values: a ? Object.assign(clone(a), { min: a.min || '' }) : { kind: 'Fabrik' },
@@ -5184,7 +6841,7 @@
       title: isNew ? 'Chrono-Messung' : 'Messung bearbeiten',
       sections: [
         { fields: [{ k: 'date', l: 'Datum', type: 'date', req: 1 }, { k: 'gid', l: 'Waffe', type: 'select', opts: gunOpts(), missing: '– gelöschte Waffe –' }] },
-        { h: 'Munition', fields: [{ k: 'aid', l: 'Munitionssorte', type: 'select', opts: ammoOpts(), missing: '– gelöschte Munition –' }, { k: 'lid', l: 'oder Ladung', type: 'select', opts: loadOpts(), missing: '– gelöschte Ladung –' }, { k: 'gr', l: 'Geschossgewicht', type: 'num', min: 0, unit: 'gr', hint: 'Für den Power Factor. Wird aus der Ladung übernommen.' }] },
+        { h: 'Munition', fields: [{ k: 'aid', l: 'Munitionssorte', type: 'select', opts: ammoOpts(), missing: '– gelöschte Munition –' }, { k: 'lid', l: 'oder Ladung', type: 'select', opts: loadOpts(), missing: '– gelöschte Ladung –', hide: !RL() && !v.lid }, { k: 'gr', l: 'Geschossgewicht', type: 'num', min: 0, unit: 'gr', hint: 'Für den Power Factor. Wird aus der Ladung übernommen.' }] },
         { h: 'Messwerte', fields: [{ k: 'unit', l: 'Einheit', type: 'seg', opts: [['ms', 'm/s'], ['fps', 'fps']] }, { k: 'vs', l: 'Geschwindigkeit je Schuss', type: 'textarea', req: 1, rows: 4, ph: '352 355 349 351 356', hint: 'Mit Leerzeichen oder Zeilenumbruch trennen. Komma als Dezimalzeichen ist erlaubt.' }, { k: 'temp', l: 'Temperatur', type: 'num', unit: '°C' }] }
       ],
       values: v,
@@ -6091,7 +7748,7 @@
         }
         // Wiederladen gegen Fabrikmunition, je Kaliber im gewählten Zeitraum
         const sv2 = reloadSavings(ss);
-        if (sv2.length) h += sec('Wiederladen gegen Fabrik') + '<div class="group">' + sv2.map((x) => '<div class="row"><span class="ico acc">' + I.bullet + '</span><div class="main"><div class="t">' + esc(x.cal) + '</div><div class="s wrap-t">' + esc(eurS(x.wl) + ' statt ' + eurS(x.fab) + ' pro Schuss · ' + n0(x.n) + ' Schuss selbst geladen') + '</div></div><div class="end"><div class="v' + (x.save < 0 ? ' c-bad' : '') + '">' + eur0(Math.abs(x.save)) + '</div><div class="vs">' + (x.save >= 0 ? 'gespart' : 'Mehrkosten') + '</div></div></div>').join('') + '</div>' + note('Material laut deinen Chargen gegen den Durchschnittspreis deiner gekauften Fabrikmunition im selben Kaliber. Ohne Presse, Zubehör und Zeit.');
+        if (sv2.length && RL()) h += sec('Wiederladen gegen Fabrik') + '<div class="group">' + sv2.map((x) => '<div class="row"><span class="ico acc">' + I.bullet + '</span><div class="main"><div class="t">' + esc(x.cal) + '</div><div class="s wrap-t">' + esc(eurS(x.wl) + ' statt ' + eurS(x.fab) + ' pro Schuss · ' + n0(x.n) + ' Schuss selbst geladen') + '</div></div><div class="end"><div class="v' + (x.save < 0 ? ' c-bad' : '') + '">' + eur0(Math.abs(x.save)) + '</div><div class="vs">' + (x.save >= 0 ? 'gespart' : 'Mehrkosten') + '</div></div></div>').join('') + '</div>' + note('Material laut deinen Chargen gegen den Durchschnittspreis deiner gekauften Fabrikmunition im selben Kaliber. Ohne Presse, Zubehör und Zeit.');
         // Prognose
         const fc = forecastItems().slice(0, 10);
         if (fc.length) h += sec('Als Nächstes fällig') + '<div class="group">' + fc.map((x) => { const d = daysSince(x.date); const when = d >= 0 ? 'fällig' : 'in ' + plural(-d, 'Tag', 'Tagen'); return '<button type="button" class="row" data-act="' + esc(x.act) + '"><span class="ico ' + (d >= 0 ? 'bad' : -d <= 30 ? 'warn' : '') + '">' + x.icon + '</span><div class="main"><div class="t">' + esc(x.title) + '</div><div class="s">' + esc(x.sub) + '</div></div><div class="end"><div class="v">' + (d >= 0 ? 'jetzt' : dayMon(x.date)) + '</div><div class="vs">' + esc(when) + '</div></div>' + I.chev + '</button>'; }).join('') + '</div>' + note('Geschätzt aus deinem Schusstempo der letzten 90 Tage und den Zeitintervallen.');
@@ -6112,6 +7769,7 @@
   function historyEvents() {
     const ev = [];
     live('ses').forEach((s) => ev.push({ date: s.date, c: s.c, f: 'train', icon: I.timer, title: s.disc || s.kind || 'Termin', sub: [s.place, n0(sesRounds(s)) + ' Schuss'].filter(Boolean).join(' · '), act: 'showSes:' + s.id }));
+    live('tgt').forEach((t) => ev.push({ date: t.date, c: t.c, f: 'train', icon: I.target, title: 'Scheibe: ' + tgtTitle(t), sub: (G(t.gid) || {}).name || '', act: 'showTgt:' + t.id }));
     live('grp').forEach((g) => ev.push({ date: g.date, c: g.c, f: 'train', icon: I.target, title: 'Trefferbild ' + nd(g.size, 1) + ' mm auf ' + nd(g.dist, 0) + ' m', sub: (G(g.gid) || {}).name || '', act: 'showGrp:' + g.id }));
     live('gun').forEach((g) => journalOf(g).forEach((l) => ev.push({ date: l.date, c: 0, f: 'maint', icon: I[JICON[l.type] || 'check'], title: l.title, sub: g.name + (l.note ? ' · ' + l.note : ''), act: 'showGun:' + g.id })));
     live('kit').forEach((k) => kitsLog(k).forEach((l) => { if (l.type === 'mag') ev.push({ date: l.date, c: 0, f: 'maint', icon: I.mag, title: l.title, sub: k.name, act: 'showKit:' + k.id }); }));
@@ -6128,7 +7786,7 @@
       title: 'Verlauf', live: true,
       render: () => {
         const all = historyEvents().filter((e) => filter === 'all' || e.f === filter);
-        let h = '<div class="hscroll" style="margin-top:4px">' + [['all', 'Alles'], ['train', 'Training'], ['maint', 'Wartung'], ['stock', 'Lager & Laden'], ['exp', 'Ausgaben']].map((x) => '<button type="button" class="fchip" aria-pressed="' + (filter === x[0]) + '" data-hf="' + x[0] + '">' + x[1] + '</button>').join('') + '</div>';
+        let h = '<div class="hscroll" style="margin-top:4px">' + [['all', 'Alles'], ['train', 'Training'], ['maint', 'Wartung'], ['stock', RL() ? 'Lager & Laden' : 'Lager'], ['exp', 'Ausgaben']].map((x) => '<button type="button" class="fchip" aria-pressed="' + (filter === x[0]) + '" data-hf="' + x[0] + '">' + x[1] + '</button>').join('') + '</div>';
         if (!all.length) return h + '<div style="margin-top:16px">' + emptyHTML(I.clock, 'Noch nichts passiert', 'Hier erscheint alles, was du einträgst: Termine, Wartung, Einkäufe, Chargen und Messungen.', '') + '</div>';
         let cur = '';
         all.slice(0, limit).forEach((e) => {
@@ -6153,6 +7811,7 @@
     const o = M.get(p.owner);
     if (!o || o.del) return 'Gelöschter Eintrag';
     if (o.t === 'grp') return 'Trefferbild ' + nd(o.size, 1) + ' mm';
+    if (o.t === 'tgt') return 'Scheibe ' + tgtTitle(o);
     return o.name || '';
   }
   function gallery() {
@@ -6284,6 +7943,7 @@
   }
   /* Datei teilen (iPhone/iPad) oder herunterladen (Mac). */
   function shareFile(blob, name, type) {
+    holdLock();
     let file = null;
     try { file = new File([blob], name, { type }); } catch (e) { file = null; }
     if (IS_TOUCH && file && navigator.canShare && navigator.canShare({ files: [file] })) {
@@ -6407,7 +8067,7 @@
         h += '<div class="card" style="margin-top:12px;font-size:15px"><b>So bleiben ' + DEVICES + ' gleich</b><ol style="margin:8px 0 0;padding-left:20px;color:var(--sec)">' +
           '<li style="margin-bottom:6px">Bevor du auf einem Gerät weitermachst: <b style="color:var(--ink)">Laden</b> und die Datei „' + SYNC_NAME + '“ aus ' + CLOUD + ' wählen.</li>' +
           (IS_ANDROID ? '<li>Danach: <b style="color:var(--ink)">Sichern</b> → „Drive“ wählen. Google Drive legt dabei eine neue Kopie an: beim nächsten Laden die neueste nehmen, alte Kopien kannst du löschen.</li>' : IS_TOUCH ? '<li>Danach: <b style="color:var(--ink)">Sichern</b> → „In Dateien sichern“ → iCloud Drive → dieselbe Datei ersetzen.</li>' : '<li>Danach: <b style="color:var(--ink)">Sichern</b>. Am Mac landet die Datei im Download-Ordner. Zieh sie nach iCloud Drive und ersetze die alte.</li>') +
-          '</ol><p style="margin:10px 0 0;color:var(--sec)">Laden führt zusammen: Neueres gewinnt, nichts wird blind überschrieben. Löschungen werden mit übertragen.</p></div>';
+          '</ol><p style="margin:10px 0 0;color:var(--sec)">Laden führt zusammen: Neueres gewinnt, nichts wird blind überschrieben. Löschungen werden mit übertragen.</p><p style="margin:10px 0 0;color:var(--sec)">Die Datei ist verschlüsselt. Auf einem neuen Gerät beim ersten Start „Mit Sync-Datei einrichten“ wählen und dasselbe Passwort eingeben.</p></div>';
         h += sec('Übersicht & Berichte') + '<div class="group">' +
           '<button type="button" class="row" data-act="expenses"><span class="ico acc">' + I.euro + '</span><div class="main"><div class="t">Ausgaben</div><div class="s">Gesamt und je Jahr, nach Bereichen</div></div>' + I.chev + '</button>' +
           '<button type="button" class="row" data-act="analytics"><span class="ico acc">' + I.chart + '</span><div class="main"><div class="t">Auswertung</div><div class="s">Verlauf, Kosten, Prognosen, Vorrat</div></div>' + I.chev + '</button>' +
@@ -6418,9 +8078,16 @@
           '<button type="button" class="row" data-act="optCat:L"><span class="ico acc">' + I.scope + '</span><div class="main"><div class="t">Optiken für Langwaffen</div><div class="s">' + plural(optUseCount('L'), 'Optik', 'Optiken') + ' · Rotpunkt, Prisma, LPVO, Zielfernrohr</div></div>' + I.chev + '</button>' +
           '<button type="button" class="row" data-act="optCat:K"><span class="ico acc">' + I.scope + '</span><div class="main"><div class="t">Optiken für Kurzwaffen</div><div class="s">' + plural(optUseCount('K'), 'Optik', 'Optiken') + ' · Rotpunkt und Reflexvisiere</div></div>' + I.chev + '</button>' +
           '<button type="button" class="row" data-act="optCat:A"><span class="ico">' + I.search + '</span><div class="main"><div class="t">Alle Optiken</div><div class="s">' + plural(OPTICS_DB.length, 'Eintrag', 'Einträge') + ' mit Datenblatt, Stand ' + OPTICS_ASOF + '</div></div>' + I.chev + '</button></div>';
-        h += sec('Kataloge') + '<div class="group"><button type="button" class="row" data-act="gunCat"><span class="ico acc">' + I.target + '</span><div class="main"><div class="t">Waffen-Katalog</div><div class="s">' + plural(GUNS_DB.length, 'Modell', 'Modelle') + ' mit Datenblatt und Optik-Montage, Stand ' + GUNS_ASOF + '</div></div>' + I.chev + '</button><button type="button" class="row" data-act="pwCat"><span class="ico acc">' + I.drop + '</span><div class="main"><div class="t">Pulverkatalog</div><div class="s">' + IB_PW.length + ' Pulver, ' + IB_LD.length + ' Zeilen Herstellerladedaten</div></div>' + I.chev + '</button></div>';
+        h += sec('Kataloge') + '<div class="group"><button type="button" class="row" data-act="gunCat"><span class="ico acc">' + I.target + '</span><div class="main"><div class="t">Waffen-Katalog</div><div class="s">' + plural(GUNS_DB.length, 'Modell', 'Modelle') + ' mit Datenblatt und Optik-Montage, Stand ' + GUNS_ASOF + '</div></div>' + I.chev + '</button>' + (RL() ? '<button type="button" class="row" data-act="pwCat"><span class="ico acc">' + I.drop + '</span><div class="main"><div class="t">Pulverkatalog</div><div class="s">' + IB_PW.length + ' Pulver, ' + IB_LD.length + ' Zeilen Herstellerladedaten</div></div>' + I.chev + '</button>' : '') + '</div>';
         h += sec('Daten übernehmen') + '<div class="group"><button type="button" class="row" data-act="importText"><span class="ico">' + I.doc + '</span><div class="main"><div class="t">Aus der alten Schützenbuch-Version</div><div class="s">Backup-Text einfügen</div></div>' + I.chev + '</button></div>';
+        h += sec('Sicherheit') + '<div class="group"><div class="row"><span class="ico ok">' + I.shield + '</span><div class="main"><div class="t">Verschlüsselt</div><div class="s wrap-t">AES-256 auf dem Gerät und in der Sync-Datei. Lesbar nur mit deinem Passwort.</div></div></div>' +
+          '<button type="button" class="row" data-act="lockAfter"><span class="ico">' + I.clock + '</span><div class="main"><div class="t">Automatisch sperren</div><div class="s">' + esc((LOCK_OPTS.find((o) => o[0] === lockAfter()) || LOCK_OPTS[1])[1]) + ' im Hintergrund, nach 10 Minuten ohne Bedienung</div></div><span class="chip">Ändern</span></button>' +
+          '<button type="button" class="row" data-act="changePw"><span class="ico">' + I.lock + '</span><div class="main"><div class="t">Passwort ändern</div></div>' + I.chev + '</button>' +
+          '<button type="button" class="row" data-act="lockNow"><span class="ico">' + I.lock + '</span><div class="main"><div class="t">Jetzt sperren</div></div>' + I.chev + '</button></div>';
+        h += sec('Bereiche') + '<div class="group"><button type="button" class="row" data-act="toggleReload"><span class="ico">' + I.bullet + '</span><div class="main"><div class="t">Wiederladen</div><div class="s wrap-t">' + (RL() ? 'An – Ladungen, Komponenten, Hülsen, Rechner und Pulverkatalog' : 'Aus – nur Fabrikmunition, Chrono liegt im Lager') + '</div></div><span class="switch"><input type="checkbox" tabindex="-1" aria-hidden="true" disabled' + (RL() ? ' checked' : '') + '><i></i></span></button></div>' +
+          note('Ausblenden löscht nichts. Schaltest du es wieder ein, ist alles wieder da.');
         h += sec('Anpassen') + '<div class="group"><button type="button" class="row" data-act="discs"><span class="ico">' + I.timer + '</span><div class="main"><div class="t">Eigene Disziplinen</div><div class="s">' + ((cfg().disc || []).length ? plural((cfg().disc || []).length, 'eigener Eintrag', 'eigene Einträge') : 'Ergänzen, was in der Liste fehlt') + '</div></div>' + I.chev + '</button>' +
+          '<button type="button" class="row" data-act="news"><span class="ico">' + I.sparkle + '</span><div class="main"><div class="t">Neu in dieser Version</div><div class="s">Was sich zuletzt geändert hat</div></div>' + I.chev + '</button>' +
           '<button type="button" class="row" data-act="onboarding"><span class="ico">' + I.sparkle + '</span><div class="main"><div class="t">Einführung ansehen</div><div class="s">Die wichtigsten Funktionen in ' + ['', '', '', '', 'vier', 'fünf', 'sechs', 'sieben'][ONB.length] + ' Schritten</div></div>' + I.chev + '</button></div>';
         let cnt = 0; M.forEach((r) => { if (!r.del && r.t !== 'cfg') cnt++; });
         h += sec('Über die App') + '<div class="group"><div class="kv"><span>Version</span><b>' + VERSION + '</b></div><div class="kv"><span>Einträge auf diesem Gerät</span><b>' + n0(cnt) + '</b></div><div class="kv"><span>Installiert</span><b>' + (STANDALONE ? 'Ja, als App' : 'Nein, im Browser') + '</b></div><div class="kv"><span>Speicher</span><b>' + (Store.ls ? 'Einfacher Speicher' : 'Gerätespeicher (IndexedDB)') + '</b></div></div>';
@@ -6434,9 +8101,10 @@
     return { app: 'schuetzenbuch', v: 3, exported: Date.now(), device: META.dev, records: Array.from(M.values()).filter((r) => withPhotos || r.t !== 'photo') };
   }
   async function markExported(ts) { META.lastExport = ts; await saveMeta(); refresh(); }
-  function exportData() {
+  async function exportData() {
     const payload = syncPayload();
-    const json = JSON.stringify(payload);
+    /* Die Sync-Datei ist immer verschlüsselt; lesbar nur mit dem Passwort. */
+    const json = await encFile(payload);
     /* Chrome auf Android teilt keine JSON-Dateien, als Text geteilt erscheint Google Drive in der Auswahl. Der Inhalt bleibt dieselbe JSON-Datei. */
     const type = IS_ANDROID ? 'text/plain' : 'application/json';
     shareFile(new Blob([json], { type }), SYNC_NAME, type).then((ok) => {
@@ -6467,7 +8135,7 @@
   }
   /* opts.quiet: ohne Abschlussmeldung (Beispieldaten in der Vorschau). */
   async function doImport(text, opts) {
-    const r = mergePayload(text);
+    const r = mergePayload(await openSyncText(text));
     r.changes.forEach((x) => M.set(x.id, x));
     if (r.changes.length) await Store.putRecords(r.changes);
     let localNewer = 0;
@@ -6547,10 +8215,10 @@
   const ONB = [
     { icon: 'target', t: 'Dein Schießbuch', d: ['Waffen, Training, Munition und Wiederladen an einem Ort.', 'Jeder Termin rechnet Schusszähler, Wartung und Lagerbestand automatisch mit.'] },
     { icon: 'wrench', t: 'Waffen mit Wartungsplan', d: ['Der Assistent fragt Plattform, Angaben, Optik und Pflege ab und legt passende Intervalle an.', 'Optiken, Läufe und Magazine haben eigene Zähler. Abgebautes landet mit seiner Geschichte in der Teilekiste.'] },
-    { icon: 'timer', t: 'Training, das zählt', d: ['Termine mit Störungen und Timer-Import aus der Drills-App, dazu Bestzeit und Verlauf je Drill.', 'Trefferbilder mit Foto, Streukreis in MOA und mrad, dazu der Jahresnachweis mit Bedürfnis-Check nach § 14 WaffG.'] },
-    { icon: 'gauge', t: 'Wiederladen mit Quelle', d: ['Jede Ladung mit Quelle und Charge. Ladedaten der Hersteller wählst du nach Geschoss aus, der Pulverkatalog kennt 252 Pulver.', 'Der Rechner zeigt, wie sich v0 und Druck verhalten, und lernt aus deinen Chrono-Messungen. Geladen wird nach Herstellerdaten, mit der Startladung beginnend.'] },
+    { icon: 'timer', t: 'Training, das zählt', d: ['Termine mit Störungen und Timer-Import aus der Drills-App, dazu Bestzeit und Verlauf je Drill.', 'Scheiben per Foto auswerten: IPSC mit A, C, D und Hit Factor, BDS mit Ringen. Dazu Streukreis in MOA und der Jahresnachweis mit Bedürfnis-Check nach § 14 WaffG.'] },
+    { icon: 'gauge', t: 'Lädst du selbst wieder?', ask: 1, d: ['Dann dokumentiert die App jede Ladung mit Quelle und Charge, mit Herstellerladedaten und einem Pulverkatalog. Der Rechner lernt aus deinen Chrono-Messungen.', 'Wenn nicht, blende den Bereich einfach aus. Umstellen kannst du das jederzeit in den Einstellungen.'] },
     { icon: 'chart', t: 'Auswertung und Prognose', d: ['Schuss pro Woche, Kosten pro Monat, Verteilung je Waffe und Kaliber.', 'Die App schätzt aus deinem Tempo, wann Wartung fällig ist und wie lange der Vorrat reicht.'] },
-    { icon: 'shield', t: 'Deine Daten gehören dir', d: ['Alles bleibt auf dem Gerät, ohne Konto und ohne Tracking.', 'Über eine Sync-Datei in ' + CLOUD + ' bleiben ' + DEVICES + ' gleich. Die Versicherungsliste gibt es als PDF.'] }
+    { icon: 'shield', t: 'Deine Daten gehören dir', d: ['Alles bleibt verschlüsselt auf dem Gerät, ohne Konto, ohne Server und ohne Tracking. Ohne dein Passwort ist nichts lesbar.', 'Über eine verschlüsselte Sync-Datei in ' + CLOUD + ' bleiben ' + DEVICES + ' gleich. Die Versicherungsliste gibt es als PDF.'] }
   ];
   function onboarding() {
     let i = 0;
@@ -6558,13 +8226,14 @@
     w.className = 'onb';
     const draw = () => {
       const s = ONB[i];
-      w.innerHTML = '<button type="button" class="onb-skip" data-o="skip">Überspringen</button><div class="onb-body"><div class="onb-ico">' + I[s.icon] + '</div><h2>' + esc(s.t) + '</h2>' + s.d.map((p) => '<p>' + esc(p) + '</p>').join('') + '</div><div class="onb-dots">' + ONB.map((_, k) => '<i class="' + (k === i ? 'on' : '') + '"></i>').join('') + '</div><button type="button" class="btn onb-next" data-o="next">' + (i === ONB.length - 1 ? 'Los geht’s' : 'Weiter') + '</button>';
+      w.innerHTML = '<button type="button" class="onb-skip" data-o="skip">Überspringen</button><div class="onb-body"><div class="onb-ico">' + I[s.icon] + '</div><h2>' + esc(s.t) + '</h2>' + s.d.map((p) => '<p>' + esc(p) + '</p>').join('') + '</div><div class="onb-dots">' + ONB.map((_, k) => '<i class="' + (k === i ? 'on' : '') + '"></i>').join('') + '</div>' + (s.ask ? '<button type="button" class="btn onb-next" data-o="next">Ja, ich lade selbst</button><button type="button" class="btn tint onb-alt" data-o="rl0">Nein, ausblenden</button>' : '<button type="button" class="btn onb-next" data-o="next">' + (i === ONB.length - 1 ? 'Los geht’s' : 'Weiter') + '</button>');
     };
     const done = () => { META.onboarded = true; saveMeta(); w.classList.remove('on'); setTimeout(() => w.remove(), 260); };
     w.addEventListener('click', (ev) => {
       const b = ev.target.closest('[data-o]');
       if (!b) return;
       if (b.dataset.o === 'skip' || i === ONB.length - 1) { done(); return; }
+      if (ONB[i].ask) { const on = b.dataset.o !== 'rl0'; if (on !== RL()) setReload(on).then(() => refresh()); }
       i++; draw();
     });
     draw();
@@ -6572,11 +8241,66 @@
     requestAnimationFrame(() => w.classList.add('on'));
   }
 
+  /* ================= Neu in dieser Version =================
+     Nach einem Update erscheint einmal eine kurze Übersicht. Neueste Version zuerst. */
+  const CHANGES = [
+    { v: '3.25.0', items: [
+      { ic: 'doc', t: 'Trainingsbibliothek', w: 'Training → Bibliothek', d: 'Fertige Trainingspläne und über 30 Übungen nach Profis wie Christian Sailer, Eric Grauffel, JJ Racaza und Ben Stoeger, dazu Grundlagen und BDS-Disziplinen. Jeder Plan zeigt Schuss, Dauer und Schuss pro Stunde.', ex: 'Beispiel: „IPSC Grundlagen“ öffnen und „Termin mit diesem Plan anlegen“ tippen. Ablauf und Schusszahl stehen dann schon im Termin.', go: 'goLib' },
+      { ic: 'plus', t: 'Eigene Pläne und Übungen', w: 'Bibliothek → Plus oben rechts', d: 'Übungen zu eigenen Plänen zusammenstellen oder eine Vorlage mit „Anpassen“ kopieren und ändern.', ex: 'Beispiel: Bei einer Übung „Zu Plan hinzufügen“ tippen.' },
+      { ic: 'sparkle', t: 'Dieser Hinweis', w: 'Einstellungen → Neu in dieser Version', d: 'Nach jedem Update erscheint diese kurze Übersicht einmal. Später findest du sie in den Einstellungen.' }
+    ] },
+    { v: '3.24.0', items: [
+      { ic: 'lock', t: 'Daten verschlüsselt, App mit Passwort', w: 'Beim Start · Einstellungen → Sicherheit', d: 'Alles liegt verschlüsselt auf dem Gerät, auch die Sync-Datei. Die App sperrt sich im Hintergrund, das Schloss oben auf der Übersicht sperrt sofort.', ex: 'Beispiel: Neues Gerät beim ersten Start mit „Mit Sync-Datei einrichten“ und demselben Passwort einrichten.', go: 'settings' }
+    ] },
+    { v: '3.23.0', items: [
+      { ic: 'camera', t: 'Scheibe per Foto auswerten', w: 'Training → Scheiben', d: 'IPSC (A, C, D, Hit Factor) und BDS 25 m Präzision (Ringe, Innenzehner). Die App findet die Löcher, du korrigierst per Tippen.', go: 'goTgt' },
+      { ic: 'bullet', t: 'Wiederladen ausblendbar', w: 'Einstellungen → Bereiche', d: 'Wer nicht selbst lädt, blendet Tab Laden, Komponenten und Pulverkatalog aus. Chrono liegt dann im Lager.' }
+    ] }
+  ];
+  const verNum = (v) => String(v || '0').split('.').map((x) => +x || 0).reduce((a, x) => a * 1000 + x, 0);
+  function newsSheet(list) {
+    if (!list || !list.length) return;
+    openSheet({
+      title: 'Was ist neu',
+      render: () => '<p class="tl-desc" style="margin-top:6px">' + (list.length === 1 ? 'Das ist neu in Version ' + list[0].v + ':' : 'Seit deinem letzten Update ist Folgendes neu:') + '</p>' + list.map((c) => sec('Version ' + c.v) + '<div class="news">' + c.items.map((x) =>
+        '<div class="news-i"><span class="ico acc">' + (I[x.ic] || I.sparkle) + '</span><div><b>' + esc(x.t) + '</b><span class="news-w">' + esc(x.w) + '</span><p>' + esc(x.d) + '</p>' + (x.ex ? '<p class="news-ex">' + esc(x.ex) + '</p>' : '') +
+        (x.go ? '<button type="button" class="link" data-act="' + esc(x.go) + '">Ansehen</button>' : '') + '</div></div>').join('') + '</div>').join('') +
+        '<div class="btns one"><button type="button" class="btn" data-news-ok>Alles klar</button></div>',
+      mount: (root, e) => root.addEventListener('click', (ev) => { if (ev.target.closest('[data-news-ok]')) closeSheet(e); })
+    });
+  }
+  /* Einmal nach einem Update zeigen; bei neuer Installation still merken. */
+  function newsCheck() {
+    const seen = META.seenVersion;
+    if (seen === VERSION) return;
+    let hasData = false;
+    M.forEach((r) => { if (!r.del && r.t !== 'cfg') hasData = true; });
+    META.seenVersion = VERSION;
+    saveMeta();
+    if (!seen && !hasData) return;
+    const list = CHANGES.filter((c) => verNum(c.v) <= verNum(VERSION) && (!seen || verNum(c.v) > verNum(seen))).slice(0, 3);
+    if (list.length) setTimeout(() => newsSheet(list), 450);
+  }
+
   /* ================= Aktionen ================= */
   const A = {
     settings, history: historySheet, analytics, gallery, insurance: () => { insurancePdf().catch((e) => { console.error(e); info('PDF nicht möglich', e && e.message ? e.message : String(e)); }); },
     onboarding,
     newSes: () => sesForm(),
+    goLib: () => { closeAllSheets(); UI.trainSeg = 'lib'; UI.libSeg = 'plans'; saveUI(); if (location.hash === '#training') renderView(); else location.hash = '#training'; },
+    goTgt: () => { closeAllSheets(); UI.trainSeg = 'groups'; saveUI(); if (location.hash === '#training') renderView(); else location.hash = '#training'; },
+    news: () => newsSheet(CHANGES.slice(0, 3)),
+    libSeg: (v) => { UI.libSeg = v; saveUI(); renderView(); },
+    libCat: (v) => { UI.libCat = v; saveUI(); renderView(); },
+    tlDrill: (id) => showDrill(id),
+    tlPlan: (id) => showPlan(id),
+    tlNew: () => tlNewMenu(),
+    tlDrillNew: () => { closeAllSheets(); drillForm(); },
+    tlPlanNew: () => { closeAllSheets(); planForm(); },
+    tlAddTo: (id) => tlAddTo(id),
+    tlPlanCopy: (id) => { const p = tlPlan(id); if (p) planForm(null, p); },
+    tlDrillSes: (id) => { const d = tlDrill(id); if (d) tlStartSes(d.n, [tlBlock({ d: id, reps: +d.reps || 1, min: +d.min || 0 })], ''); },
+    tlPlanSes: (id) => { const p = tlPlan(id); if (p) tlStartSes(p.n, tlTotals(p).bl, id); },
     editSes: (id) => { const s = G(id); if (s) sesForm(s); },
     showSes, timerImport, manRun: manualRun, delRun, editRun,
     drill: (k, gid) => drillSheet(k, gid || ''),
@@ -6586,6 +8310,10 @@
     newGrp: () => grpForm(),
     newGrpFor: (sid) => { const s = G(sid); if (!s) return; const x = sesGuns(s)[0] || {}; grpForm(null, { sid, date: s.date, gid: G(x.gid) ? x.gid : '', aid: G(x.aid) ? x.aid : '' }); },
     showGrp,
+    showTgt,
+    tgtNew: () => tgtNew(),
+    tgtNewFor: (sid) => { const s = G(sid); if (!s) return; const x = sesGuns(s)[0] || {}; tgtNew({ sid, date: s.date, gid: G(x.gid) ? x.gid : '', aid: G(x.aid) ? x.aid : '' }); },
+    tgtHits: (id) => tgtEditHits(id),
     newGun: () => gunWizard(),
     quickAR: () => gunWizard(AR_PRESET),
     showGun,
@@ -6635,6 +8363,10 @@
     importText: importTextForm,
     discs: discForm,
     reset: resetAll,
+    lockNow: () => lockNow(),
+    changePw: () => changePasswordForm(),
+    lockAfter: () => { const i = LOCK_OPTS.findIndex((o) => o[0] === lockAfter()); META.lockAfter = LOCK_OPTS[(i + 1) % LOCK_OPTS.length][0]; saveMeta(); refreshSheets(); },
+    toggleReload: () => { const on = !RL(); setReload(on).then(() => { if (!on && location.hash === '#laden') location.hash = '#start'; refresh(); toast(on ? 'Wiederladen eingeblendet' : 'Wiederladen ausgeblendet'); }); },
     togglePhotos: () => { META.syncPhotos = META.syncPhotos === false; saveMeta(); refreshSheets(); toast(META.syncPhotos ? 'Fotos werden mitgesichert' : 'Fotos bleiben auf diesem Gerät'); },
     expenses: () => expensesSheet(),
     expNew: () => expForm(null),
@@ -6679,19 +8411,44 @@
 
   async function boot() {
     if (!location.hash) history.replaceState(null, '', '#start');
+    if (!(window.crypto && crypto.subtle && window.isSecureContext !== false)) {
+      $('#view').innerHTML = '<div class="wrap"><p style="padding:24px 4px;font-size:17px">Dieser Browser kann hier nicht verschlüsseln. Bitte die App über https in Safari oder Chrome öffnen.</p></div>';
+      return;
+    }
     await Store.open();
-    try { (await Store.allRecords()).forEach((r) => { if (r && r.id) M.set(r.id, r); }); }
-    catch (e) { console.error(e); toast('Daten konnten nicht geladen werden'); }
     try { META = (await Store.loadMeta()) || {}; } catch (e) { META = {}; }
+    let rows = [], vinfo = null, adopted = null;
+    try { rows = (await Store.allRecords()).filter((r) => r && r.id); } catch (e) { console.error(e); }
+    try { vinfo = await Store.loadVault(); } catch (e) { vinfo = null; }
+    /* Automatische Tests setzen ihr Passwort vorab; sonst fragt die App. */
+    const testPw = window.__SB_TEST_PW;
+    if (!vinfo) {
+      const hasData = rows.some((r) => r.ct || (!r.del && r.t !== 'cfg'));
+      if (testPw) { const v = await vaultCreate(testPw); Vault.key = v.key; Vault.info = v.info; await Store.saveVault(v.info); }
+      else adopted = (await setupScreen(hasData)).adopted || null;
+    } else if (testPw) { Vault.key = await vaultOpen(vinfo, testPw); Vault.info = vinfo; }
+    else await unlockScreen(vinfo);
+    const plain = [];
+    const dec = await Promise.all(rows.map((row) => (isEncRow(row) ? decRec(row).catch((e) => { console.error('Eintrag nicht lesbar', row.id, e); return null; }) : Promise.resolve(row))));
+    dec.forEach((r, i) => { if (r && r.id) { M.set(r.id, r); if (!isEncRow(rows[i])) plain.push(r); } });
+    /* Einträge aus älteren Versionen liegen im Klartext: jetzt verschlüsselt neu schreiben. */
+    if (plain.length) {
+      try { await Store.putRecords(plain); toast(plural(plain.length, 'Eintrag', 'Einträge') + ' verschlüsselt'); }
+      catch (e) { console.error(e); toast('Verschlüsseln fehlgeschlagen – ist der Gerätespeicher voll?'); }
+    }
     if (!META.dev) { META.dev = nid(); saveMeta(); }
+    if (adopted) { try { await doImport(adopted, { quiet: true }); toast('Sync-Datei geladen'); } catch (e) { info('Laden fehlgeschlagen', e.message || String(e)); } }
+    initAutoLock();
     renderView();
+    window.__SB.ready = true;
     if (!META.onboarded && !live('gun').length && !live('ses').length) onboarding();
+    newsCheck();
     if (navigator.storage && navigator.storage.persist) navigator.storage.persist().catch(() => {});
     registerSW();
   }
 
   // Für automatische Tests
-  window.__SB = { beduerfnis, addMonths, addDays, today, gunFrom, IB, ibFit, ibRun, ibPrior, ibOwnPts, ibCoef, IB_PW, IB_CAL, IB_LD, M, UI, META: () => META, parseNum, parseCSV, guessCols, buildRuns, mergePayload, chrStats, partState, partDue, gunRounds, gunRoundsAt, kitRounds, ammoStock, compStock, unitCost, nachweisText, syncPayload, doImport, grpStats, forecastItems };
+  window.__SB = { beduerfnis, addMonths, addDays, today, gunFrom, IB, ibFit, ibRun, ibPrior, ibOwnPts, ibCoef, IB_PW, IB_CAL, IB_LD, M, UI, META: () => META, parseNum, parseCSV, guessCols, buildRuns, mergePayload, chrStats, partState, partDue, gunRounds, gunRoundsAt, kitRounds, ammoStock, compStock, unitCost, nachweisText, syncPayload, doImport, grpStats, forecastItems, openSyncText, tlTotals, tlPlan, tlDrill, TGT, tgtScore, tgtHomog, hApply, tgtRectify, tgtDetect, tgtAutoBds, tgtNew, tgtLoad, tgtFind, tgtForm, tgtRefine, tgtState: () => TGT_ST, polyOffset, TGT_IPSC_CARD };
 
   boot();
 
