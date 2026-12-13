@@ -3,7 +3,7 @@
 'use strict';
 (function () {
   /* ================= Grundlagen ================= */
-  const VERSION = '3.25.0';
+  const VERSION = '3.26.0';
   const TYPES = ['gun', 'ses', 'ammo', 'comp', 'load', 'brass', 'chr', 'cfg', 'kit', 'grp', 'photo', 'ibc', 'exp', 'tgt', 'tdr', 'tpl'];
   const SYNC_NAME = 'Schuetzenbuch-Sync.json';
 
@@ -888,6 +888,7 @@
     const raw = await unwrapRaw(info, oldPw);
     const out = await wrapRaw(raw, newPw, info.kid);
     raw.fill(0);
+    if (info.pk) out.pk = info.pk;
     return out;
   }
   /* Ein Eintrag: Kennung bleibt lesbar (zufällig), alles andere ist verschlüsselt und an die Kennung gebunden. */
@@ -906,7 +907,9 @@
   async function encFile(payload) {
     const iv = rnd(12);
     const ct = await crypto.subtle.encrypt({ name: 'AES-GCM', iv, additionalData: enc8('sb-sync-v4') }, Vault.key, enc8(JSON.stringify(payload)));
-    return JSON.stringify({ app: 'schuetzenbuch', v: 4, enc: Vault.info, exported: payload.exported, iv: b64(iv), data: b64(ct) });
+    const enc = Object.assign({}, Vault.info);
+    delete enc.pk;
+    return JSON.stringify({ app: 'schuetzenbuch', v: 4, enc, exported: payload.exported, iv: b64(iv), data: b64(ct) });
   }
   async function decFile(d, key) {
     const pt = await crypto.subtle.decrypt({ name: 'AES-GCM', iv: unb64(d.iv), additionalData: enc8('sb-sync-v4') }, key, unb64(d.data));
@@ -924,10 +927,135 @@
     const text2 = await decFile(d, key);
     /* Angebot: den Schlüssel der Datei übernehmen, damit beide Geräte ohne Nachfrage synchronisieren. */
     if (Vault.key && (await confirmDlg({ title: 'Schlüssel übernehmen?', msg: 'Dann öffnen beide Geräte die Sync-Datei ohne Nachfrage. Dieses Gerät entsperrst du danach mit dem Passwort, das du gerade eingegeben hast.', ok: 'Übernehmen', cancel: 'Nein' }))) {
+      const hadPk = !!(Vault.info && Vault.info.pk);
       await Store.rekey(Array.from(M.values()), key, d.enc);
-      toast('Schlüssel übernommen');
+      toast(hadPk ? 'Schlüssel übernommen. Passkey bitte neu einrichten.' : 'Schlüssel übernommen');
     }
     return text2;
+  }
+
+  /* ---------- Passkey (Face ID, Touch ID, Fingerabdruck) ----------
+     Der Passkey liefert über die WebAuthn-PRF-Erweiterung ein geheimes, nur nach biometrischer Bestätigung
+     verfügbares Byte-Muster. Daraus entsteht ein zweiter Schlüssel, der den Datenschlüssel verpackt.
+     Das Passwort bleibt gültig (Rückfallweg, neue Geräte, Sync-Datei). */
+  const IS_APPLE = /iPhone|iPad|iPod|Macintosh/.test(navigator.userAgent);
+  const PK_NAME = IS_APPLE ? 'Face ID / Touch ID' : IS_ANDROID ? 'Fingerabdruck oder Gesicht' : 'Passkey';
+  const pkAvailable = () => !!(window.PublicKeyCredential && navigator.credentials && navigator.credentials.create);
+  /* Meldet der Browser schon vorab, ob er PRF kann? (false = sicher nicht, null = unbekannt) */
+  async function pkPrfHint() {
+    try { if (PublicKeyCredential.getClientCapabilities) { const c = await PublicKeyCredential.getClientCapabilities(); if (c && c['extension:prf'] === false) return false; if (c && c['extension:prf']) return true; } } catch (e) { /* unbekannt */ }
+    return null;
+  }
+  async function pkKey(secret) {
+    const base = await crypto.subtle.importKey('raw', secret, 'HKDF', false, ['deriveKey']);
+    return crypto.subtle.deriveKey({ name: 'HKDF', hash: 'SHA-256', salt: new Uint8Array(32), info: enc8('sb-passkey-v1') }, base, { name: 'AES-GCM', length: 256 }, false, ['encrypt', 'decrypt']);
+  }
+  const prfOf = (cred) => { const x = cred && cred.getClientExtensionResults ? cred.getClientExtensionResults() : {}; return x && x.prf && x.prf.results && x.prf.results.first ? new Uint8Array(x.prf.results.first) : null; };
+  /* Muss direkt aus einem Tipp heraus aufgerufen werden (Safari verlangt eine Nutzeraktion). */
+  function pkCreate(salt) {
+    return navigator.credentials.create({ publicKey: {
+      rp: { name: 'Schützenbuch' },
+      user: { id: rnd(16), name: 'Schützenbuch', displayName: 'Schützenbuch' },
+      challenge: rnd(32),
+      pubKeyCredParams: [{ type: 'public-key', alg: -7 }, { type: 'public-key', alg: -257 }],
+      authenticatorSelection: { residentKey: 'required', userVerification: 'required' },
+      timeout: 120000,
+      extensions: { prf: { eval: { first: salt } } }
+    } });
+  }
+  function pkGet(cid, salt) {
+    return navigator.credentials.get({ publicKey: {
+      challenge: rnd(32), allowCredentials: [{ type: 'public-key', id: cid }], userVerification: 'required', timeout: 120000,
+      extensions: { prf: { eval: { first: salt } } }
+    } });
+  }
+  /* Datenschlüssel mit dem Passkey-Geheimnis verpacken (Passwort nötig, um ihn einmal auszupacken). */
+  async function pkWrap(info, pw, cid, salt, secret) {
+    const raw = await unwrapRaw(info, pw);
+    const iv = rnd(12), k = await pkKey(secret);
+    const wk = await crypto.subtle.encrypt({ name: 'AES-GCM', iv, additionalData: enc8('sb-pk-v1') }, k, raw);
+    raw.fill(0);
+    return { v: 1, cid: b64(cid), salt: b64(salt), iv: b64(iv), wk: b64(wk), at: Date.now() };
+  }
+  async function pkOpen(pk, secret) {
+    const k = await pkKey(secret);
+    let raw;
+    try { raw = new Uint8Array(await crypto.subtle.decrypt({ name: 'AES-GCM', iv: unb64(pk.iv), additionalData: enc8('sb-pk-v1') }, k, unb64(pk.wk))); }
+    catch (e) { throw new Error('Passkey passt nicht'); }
+    const key = await aesKey(raw);
+    raw.fill(0);
+    return key;
+  }
+  const pkNoPrf = 'Dieses Gerät gibt den Passkey-Schlüssel nicht heraus. Nötig sind iOS/iPadOS 18.4 oder neuer bzw. macOS 15 mit iCloud-Schlüsselbund, oder Android mit dem Google Passwortmanager in Chrome.';
+  /* Einrichten: kleiner Dialog, dessen Knöpfe die Passkey-Abfrage direkt auslösen. */
+  /* pw: Passwort, wenn gerade eingegeben (dann keine zweite Abfrage). offer: einmaliges Angebot nach dem Entsperren. */
+  function pkSetup(pw0, offer) {
+    if (!pkAvailable()) { info('Passkey', 'Dieser Browser unterstützt keine Passkeys.'); return; }
+    const salt = rnd(32);
+    const w = document.createElement('div');
+    w.className = 'alert-wrap on';
+    w.innerHTML = '<div class="alert" role="alertdialog" aria-modal="true"><div class="alert-bd"><h4>' + (offer ? 'Künftig mit ' + esc(PK_NAME) + ' entsperren?' : 'Mit ' + esc(PK_NAME) + ' entsperren') + '</h4><p data-t>Die App legt einen Passkey im ' + (IS_APPLE ? 'iCloud-Schlüsselbund' : IS_ANDROID ? 'Google Passwortmanager' : 'Passwortmanager') + ' an. Danach öffnest du sie ohne Passwort. Dein Passwort bleibt gültig, z. B. für neue Geräte.</p><p class="pk-err" data-e></p></div><div class="alert-acts"><button type="button" data-x>' + (offer ? 'Nein, danke' : 'Abbrechen') + '</button><button type="button" class="b" data-go>' + (offer ? 'Ja, einrichten' : 'Passkey anlegen') + '</button></div></div>';
+    document.body.appendChild(w);
+    const err = (m) => { w.querySelector('[data-e]').textContent = m || ''; };
+    const close = () => { w.remove(); if (offer) { META.pkAsked = 1; saveMeta(); } };
+    let cid = null, secret = null;
+    const finish = async () => {
+      close();
+      const pw = pw0 != null ? pw0 : await confirmDlg({ title: 'Passwort bestätigen', msg: 'Zum Abschluss einmal dein App-Passwort.', input: 'Passwort', pw: true, ok: 'Fertig' });
+      pw0 = null;
+      if (pw == null) return;
+      try {
+        const pk = await pkWrap(Vault.info, pw, cid, salt, secret);
+        secret.fill(0);
+        const vi = Object.assign({}, Vault.info, { pk });
+        await Store.saveVault(vi);
+        Vault.info = vi;
+        toast('Entsperren mit ' + PK_NAME + ' eingerichtet');
+        refreshSheets();
+      } catch (e) { toast(e.message === 'Falsches Passwort' ? 'Falsches Passwort, nichts geändert.' : 'Einrichten fehlgeschlagen'); }
+    };
+    w.querySelector('[data-x]').onclick = () => { pw0 = null; close(); if (offer) toast('Geht später unter Einstellungen → Sicherheit'); };
+    w.querySelector('[data-go]').onclick = (ev) => {
+      const b = ev.currentTarget;
+      if (cid && !secret) {
+        /* Zweiter Schritt, falls das Gerät den Schlüssel erst beim Anmelden liefert */
+        pkGet(cid, salt).then((c) => { secret = prfOf(c); if (!secret) { err(pkNoPrf); return; } finish(); }).catch((e) => err(e && e.name === 'NotAllowedError' ? 'Abgebrochen.' : 'Fehlgeschlagen: ' + (e.message || e)));
+        return;
+      }
+      pkCreate(salt).then((c) => {
+        const ext = c.getClientExtensionResults ? c.getClientExtensionResults() : {};
+        if (!ext.prf || ext.prf.enabled === false) { err(pkNoPrf); return; }
+        cid = new Uint8Array(c.rawId);
+        secret = prfOf(c);
+        if (secret) { finish(); return; }
+        b.textContent = 'Jetzt bestätigen';
+        err('');
+        w.querySelector('[data-t]').textContent = 'Passkey angelegt. Tippe noch einmal, um ihn zu bestätigen.';
+      }).catch((e) => err(e && e.name === 'NotAllowedError' ? 'Abgebrochen.' : 'Fehlgeschlagen: ' + (e.message || e)));
+    };
+  }
+  /* Einmal fragen, ob künftig per Face ID / Fingerabdruck entsperrt werden soll. */
+  async function pkOffer(pw) {
+    if (!pw || !pkAvailable() || (Vault.info && Vault.info.pk) || META.pkAsked) return;
+    if ((await pkPrfHint()) === false) return;
+    /* nicht über das Intro legen: warten, bis es geschlossen ist */
+    let n = 0;
+    const go = () => {
+      if ((document.querySelector('.onb') || document.querySelector('.sheet-wrap.on') || document.querySelector('.alert-wrap.on')) && n++ < 1800) { setTimeout(go, 500); return; }
+      if (!(Vault.info && Vault.info.pk)) pkSetup(pw, true);
+      pw = null;
+    };
+    setTimeout(go, 700);
+  }
+  async function pkRemove() {
+    const ok = await confirmDlg({ title: 'Passkey abschalten?', msg: 'Danach entsperrst du nur noch mit dem Passwort. Den Passkey selbst kannst du ' + (IS_APPLE ? 'in der App „Passwörter“' : 'im Passwortmanager') + ' löschen.', ok: 'Abschalten', danger: true });
+    if (!ok) return;
+    const vi = Object.assign({}, Vault.info);
+    delete vi.pk;
+    await Store.saveVault(vi);
+    Vault.info = vi;
+    toast('Passkey abgeschaltet');
+    refreshSheets();
   }
 
   /* ---------- Sperre ---------- */
@@ -972,7 +1100,7 @@
           const v = await vaultCreate(a);
           Vault.key = v.key; Vault.info = v.info;
           await Store.saveVault(v.info);
-          closeLock(w); resolve({ created: true });
+          closeLock(w); resolve({ created: true, pw: a });
         } catch (e) { console.error(e); busyBtn(w, false); err('Das hat nicht geklappt: ' + (e.message || e)); }
       });
       const from = w.querySelector('[data-from]');
@@ -995,7 +1123,7 @@
             const inner = await decFile(d, key);
             Vault.key = key; Vault.info = d.enc;
             await Store.saveVault(d.enc);
-            closeLock(w); resolve({ adopted: inner });
+            closeLock(w); resolve({ adopted: inner, pw });
           } catch (e) { busyBtn(w, false); err(e.message === 'Falsches Passwort' ? 'Falsches Passwort.' : 'Die Datei ließ sich nicht öffnen.'); }
         });
         inp.click();
@@ -1012,12 +1140,28 @@
   function unlockScreen(info) {
     return new Promise((resolve) => {
       const w = lockScreenEl(
-        '<div class="lock-ico">' + I.lock + '</div><h2>Gesperrt</h2><p>Gib dein Passwort ein, um das Schützenbuch zu öffnen.</p>' +
+        '<div class="lock-ico">' + I.lock + '</div><h2>Gesperrt</h2><p>' + (info.pk && pkAvailable() ? 'Entsperre mit ' + esc(PK_NAME) + ' oder mit deinem Passwort.' : 'Gib dein Passwort ein, um das Schützenbuch zu öffnen.') + '</p>' +
+        (info.pk && pkAvailable() ? '<button type="button" class="btn lock-pk" data-pk>' + I.shield + ' Mit ' + esc(PK_NAME) + ' entsperren</button><p class="lock-err" data-pkerr></p><p class="lock-or">oder mit Passwort</p>' : '') +
         '<form data-unlock novalidate><input type="text" name="username" value="Schützenbuch" autocomplete="username" hidden>' + pwField('a', 'Passwort', 'current-password') +
         '<p class="lock-err" data-err></p><button type="submit" class="btn">Entsperren</button></form>' +
         '<button type="button" class="lock-link" data-forgot>Passwort vergessen?</button>');
       const inp = w.querySelector('[data-p="a"]'), err = (m) => { w.querySelector('[data-err]').textContent = m || ''; };
-      setTimeout(() => { try { inp.focus(); } catch (e) { /* egal */ } }, 300);
+      const pkb = w.querySelector('[data-pk]');
+      if (pkb) {
+        pkb.addEventListener('click', () => {
+          const pe = w.querySelector('[data-pkerr]');
+          pe.textContent = '';
+          pkGet(unb64(info.pk.cid), unb64(info.pk.salt)).then(async (c) => {
+            const sec = prfOf(c);
+            if (!sec) throw new Error('Kein Schlüssel vom Passkey');
+            Vault.key = await pkOpen(info.pk, sec);
+            sec.fill(0);
+            Vault.info = info;
+            sessionStorage.removeItem('sb_fail'); sessionStorage.removeItem('sb_wait');
+            closeLock(w); resolve({});
+          }).catch((e) => { pe.textContent = e && e.name === 'NotAllowedError' ? 'Abgebrochen. Nochmal tippen oder Passwort nutzen.' : 'Passkey ging nicht: ' + (e.message || e) + '. Bitte Passwort nutzen.'; });
+        });
+      } else setTimeout(() => { try { inp.focus(); } catch (e) { /* egal */ } }, 300);
       let fails = +(sessionStorage.getItem('sb_fail') || 0), waitUntil = +(sessionStorage.getItem('sb_wait') || 0);
       w.querySelector('[data-unlock]').addEventListener('submit', async (ev) => {
         ev.preventDefault();
@@ -1028,8 +1172,9 @@
           Vault.key = await vaultOpen(info, inp.value);
           Vault.info = info;
           sessionStorage.removeItem('sb_fail'); sessionStorage.removeItem('sb_wait');
+          const pw = inp.value;
           inp.value = '';
-          closeLock(w); resolve();
+          closeLock(w); resolve({ pw });
         } catch (e) {
           busyBtn(w, false); inp.value = ''; fails++;
           if (fails >= 5) { waitUntil = Date.now() + Math.min(300, 15 * Math.pow(2, fails - 5)) * 1000; sessionStorage.setItem('sb_wait', String(waitUntil)); }
@@ -8082,6 +8227,7 @@
         h += sec('Daten übernehmen') + '<div class="group"><button type="button" class="row" data-act="importText"><span class="ico">' + I.doc + '</span><div class="main"><div class="t">Aus der alten Schützenbuch-Version</div><div class="s">Backup-Text einfügen</div></div>' + I.chev + '</button></div>';
         h += sec('Sicherheit') + '<div class="group"><div class="row"><span class="ico ok">' + I.shield + '</span><div class="main"><div class="t">Verschlüsselt</div><div class="s wrap-t">AES-256 auf dem Gerät und in der Sync-Datei. Lesbar nur mit deinem Passwort.</div></div></div>' +
           '<button type="button" class="row" data-act="lockAfter"><span class="ico">' + I.clock + '</span><div class="main"><div class="t">Automatisch sperren</div><div class="s">' + esc((LOCK_OPTS.find((o) => o[0] === lockAfter()) || LOCK_OPTS[1])[1]) + ' im Hintergrund, nach 10 Minuten ohne Bedienung</div></div><span class="chip">Ändern</span></button>' +
+          (pkAvailable() ? '<button type="button" class="row" data-act="' + (Vault.info && Vault.info.pk ? 'pkOff' : 'pkOn') + '"><span class="ico' + (Vault.info && Vault.info.pk ? ' ok' : '') + '">' + I.shield + '</span><div class="main"><div class="t">Mit ' + esc(PK_NAME) + ' entsperren</div><div class="s wrap-t">' + (Vault.info && Vault.info.pk ? 'An – Passwort bleibt als Rückfallweg' : 'Aus – Passkey statt Passwort beim Öffnen') + '</div></div><span class="switch"><input type="checkbox" tabindex="-1" aria-hidden="true" disabled' + (Vault.info && Vault.info.pk ? ' checked' : '') + '><i></i></span></button>' : '') +
           '<button type="button" class="row" data-act="changePw"><span class="ico">' + I.lock + '</span><div class="main"><div class="t">Passwort ändern</div></div>' + I.chev + '</button>' +
           '<button type="button" class="row" data-act="lockNow"><span class="ico">' + I.lock + '</span><div class="main"><div class="t">Jetzt sperren</div></div>' + I.chev + '</button></div>';
         h += sec('Bereiche') + '<div class="group"><button type="button" class="row" data-act="toggleReload"><span class="ico">' + I.bullet + '</span><div class="main"><div class="t">Wiederladen</div><div class="s wrap-t">' + (RL() ? 'An – Ladungen, Komponenten, Hülsen, Rechner und Pulverkatalog' : 'Aus – nur Fabrikmunition, Chrono liegt im Lager') + '</div></div><span class="switch"><input type="checkbox" tabindex="-1" aria-hidden="true" disabled' + (RL() ? ' checked' : '') + '><i></i></span></button></div>' +
@@ -8244,6 +8390,9 @@
   /* ================= Neu in dieser Version =================
      Nach einem Update erscheint einmal eine kurze Übersicht. Neueste Version zuerst. */
   const CHANGES = [
+    { v: '3.26.0', items: [
+      { ic: 'shield', t: 'Entsperren mit Face ID, Touch ID oder Fingerabdruck', w: 'Einstellungen → Sicherheit', d: 'Die App legt dafür einen Passkey an. Gleich nach diesem Hinweis fragt sie einmal, ob du das nutzen willst. Dein Passwort bleibt gültig, für neue Geräte und die Sync-Datei brauchst du es weiter.', ex: 'Voraussetzung: iPhone/iPad ab iOS 18.4 bzw. Mac ab macOS 15 mit iCloud-Schlüsselbund, oder Android mit Chrome und Google Passwortmanager.', go: 'settings' }
+    ] },
     { v: '3.25.0', items: [
       { ic: 'doc', t: 'Trainingsbibliothek', w: 'Training → Bibliothek', d: 'Fertige Trainingspläne und über 30 Übungen nach Profis wie Christian Sailer, Eric Grauffel, JJ Racaza und Ben Stoeger, dazu Grundlagen und BDS-Disziplinen. Jeder Plan zeigt Schuss, Dauer und Schuss pro Stunde.', ex: 'Beispiel: „IPSC Grundlagen“ öffnen und „Termin mit diesem Plan anlegen“ tippen. Ablauf und Schusszahl stehen dann schon im Termin.', go: 'goLib' },
       { ic: 'plus', t: 'Eigene Pläne und Übungen', w: 'Bibliothek → Plus oben rechts', d: 'Übungen zu eigenen Plänen zusammenstellen oder eine Vorlage mit „Anpassen“ kopieren und ändern.', ex: 'Beispiel: Bei einer Übung „Zu Plan hinzufügen“ tippen.' },
@@ -8364,6 +8513,8 @@
     discs: discForm,
     reset: resetAll,
     lockNow: () => lockNow(),
+    pkOn: () => pkSetup(),
+    pkOff: () => pkRemove(),
     changePw: () => changePasswordForm(),
     lockAfter: () => { const i = LOCK_OPTS.findIndex((o) => o[0] === lockAfter()); META.lockAfter = LOCK_OPTS[(i + 1) % LOCK_OPTS.length][0]; saveMeta(); refreshSheets(); },
     toggleReload: () => { const on = !RL(); setReload(on).then(() => { if (!on && location.hash === '#laden') location.hash = '#start'; refresh(); toast(on ? 'Wiederladen eingeblendet' : 'Wiederladen ausgeblendet'); }); },
@@ -8422,12 +8573,13 @@
     try { vinfo = await Store.loadVault(); } catch (e) { vinfo = null; }
     /* Automatische Tests setzen ihr Passwort vorab; sonst fragt die App. */
     const testPw = window.__SB_TEST_PW;
+    let usedPw = null;
     if (!vinfo) {
       const hasData = rows.some((r) => r.ct || (!r.del && r.t !== 'cfg'));
       if (testPw) { const v = await vaultCreate(testPw); Vault.key = v.key; Vault.info = v.info; await Store.saveVault(v.info); }
-      else adopted = (await setupScreen(hasData)).adopted || null;
+      else { const r = await setupScreen(hasData); adopted = r.adopted || null; usedPw = r.pw || null; }
     } else if (testPw) { Vault.key = await vaultOpen(vinfo, testPw); Vault.info = vinfo; }
-    else await unlockScreen(vinfo);
+    else usedPw = (await unlockScreen(vinfo)).pw || null;
     const plain = [];
     const dec = await Promise.all(rows.map((row) => (isEncRow(row) ? decRec(row).catch((e) => { console.error('Eintrag nicht lesbar', row.id, e); return null; }) : Promise.resolve(row))));
     dec.forEach((r, i) => { if (r && r.id) { M.set(r.id, r); if (!isEncRow(rows[i])) plain.push(r); } });
@@ -8443,6 +8595,8 @@
     window.__SB.ready = true;
     if (!META.onboarded && !live('gun').length && !live('ses').length) onboarding();
     newsCheck();
+    pkOffer(usedPw);
+    usedPw = null;
     if (navigator.storage && navigator.storage.persist) navigator.storage.persist().catch(() => {});
     registerSW();
   }
