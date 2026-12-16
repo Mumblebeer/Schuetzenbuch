@@ -817,3 +817,9 @@ html.veiled body { background: var(--bar); }
 .lock .lock-or { margin: 14px 0 0; text-align: center; font-size: 14px; color: rgba(255, 255, 255, 0.55); }
 .pk-err { color: var(--bad); font-weight: 600; min-height: 0; }
 .pk-err:empty { display: none; }
+.calc .sum { border-top: 0.5px solid var(--sep); margin-top: 4px; padding-top: 7px; }
+.calc .sum b { font-size: 16px; }
+.calc .c-sec { color: var(--sec); font-weight: 500; }
+.calc span small { display: block; font-size: 13px; margin-top: 1px; }
+.calc span small.warn { font-weight: 600; }
+.calc b { text-align: right; white-space: nowrap; }

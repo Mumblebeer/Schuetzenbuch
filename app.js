@@ -3,7 +3,7 @@
 'use strict';
 (function () {
   /* ================= Grundlagen ================= */
-  const VERSION = '3.26.0';
+  const VERSION = '3.29.0';
   const TYPES = ['gun', 'ses', 'ammo', 'comp', 'load', 'brass', 'chr', 'cfg', 'kit', 'grp', 'photo', 'ibc', 'exp', 'tgt', 'tdr', 'tpl'];
   const SYNC_NAME = 'Schuetzenbuch-Sync.json';
 
@@ -707,35 +707,79 @@
   const MEMO = new Map();
   const memo = (k, f) => { if (!MEMO.has(k)) MEMO.set(k, f()); return MEMO.get(k); };
 
+  /* Fehler, nach denen ein neuer Verbindungsaufbau hilft (bekannte iOS-Fehler: „Connection to Indexed Database server lost“, „database connection is closing“). */
+  const IDB_RETRY = /InvalidStateError|UnknownError|TransactionInactiveError|AbortError|TimeoutError|closing|lost|internal error/i;
+  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
   const Store = {
     db: null,
     ls: false,
-    open() {
-      return new Promise((resolve) => {
-        let req;
-        try { req = indexedDB.open('schuetzenbuch', 1); } catch (e) { this.ls = true; resolve(); return; }
+    /* Öffnet IndexedDB. Nur wenn der Browser gar keine IndexedDB hat (oder früher schon der einfache Speicher genutzt wurde), weicht die App auf localStorage aus. */
+    async open() {
+      let hasLs = false;
+      try { hasLs = !!localStorage.getItem('sb_vault'); } catch (e) { /* ohne localStorage */ }
+      if (!window.indexedDB) { this.ls = true; return; }
+      let last;
+      for (let i = 0; i < 3; i++) {
+        try { this.db = await this.connect(); return; } catch (e) { last = e; console.warn('IndexedDB öffnen', i + 1, e); await sleep(250 * (i + 1)); }
+      }
+      if (hasLs) { this.ls = true; return; }
+      throw Object.assign(new Error('Gerätespeicher nicht erreichbar'), { storage: true, cause: last });
+    },
+    connect() {
+      return new Promise((resolve, reject) => {
+        let req, done = false;
+        const fin = (f, v) => { if (done) return; done = true; clearTimeout(to); f(v); };
+        const to = setTimeout(() => fin(reject, new DOMException('IndexedDB antwortet nicht', 'TimeoutError')), 8000);
+        try { req = indexedDB.open('schuetzenbuch', 2); } catch (e) { fin(reject, e); return; }
         req.onupgradeneeded = () => {
           const d = req.result;
           if (!d.objectStoreNames.contains('rec')) d.createObjectStore('rec', { keyPath: 'id' });
           if (!d.objectStoreNames.contains('meta')) d.createObjectStore('meta');
+          /* Ab 3.27: große Fotodaten getrennt, damit der Start sie nicht alle laden und entschlüsseln muss. */
+          if (!d.objectStoreNames.contains('blob')) d.createObjectStore('blob', { keyPath: 'id' });
         };
-        req.onsuccess = () => { this.db = req.result; resolve(); };
-        req.onerror = () => { this.ls = true; resolve(); };
-        req.onblocked = () => { this.ls = true; resolve(); };
+        req.onsuccess = () => {
+          const db = req.result;
+          /* Verbindung bricht ab (iOS im Hintergrund): beim nächsten Zugriff neu öffnen. */
+          db.onclose = () => { if (this.db === db) this.db = null; };
+          db.onversionchange = () => { try { db.close(); } catch (e) { /* weiter */ } if (this.db === db) this.db = null; };
+          if (done) { try { db.close(); } catch (e) { /* weiter */ } return; }
+          fin(resolve, db);
+        };
+        req.onerror = () => fin(reject, req.error || new Error('IndexedDB nicht verfügbar'));
       });
     },
-    run(store, mode, fn) {
+    /* Eine Transaktion über einen oder mehrere Speicher; bei Verbindungsverlust einmal neu verbinden und wiederholen. */
+    async tx(stores, mode, fn) {
+      for (let i = 0; ; i++) {
+        try {
+          if (!this.db) this.db = await this.connect();
+          return await this.once(stores, mode, fn);
+        } catch (e) {
+          const msg = (e && (e.name + ' ' + e.message)) || String(e);
+          if (i >= 2 || !IDB_RETRY.test(msg)) throw e;
+          console.warn('IndexedDB neu verbinden:', msg);
+          try { if (this.db) this.db.close(); } catch (x) { /* weiter */ }
+          this.db = null;
+          await sleep(150 * (i + 1));
+        }
+      }
+    },
+    once(stores, mode, fn) {
       return new Promise((resolve, reject) => {
-        const tx = this.db.transaction(store, mode);
-        const os = tx.objectStore(store);
-        let result;
-        const r = fn(os);
-        if (r) r.onsuccess = () => { result = r.result; };
-        tx.oncomplete = () => resolve(result);
-        tx.onerror = () => reject(tx.error);
-        tx.onabort = () => reject(tx.error || new Error('Abgebrochen'));
+        let done = false, result;
+        const fin = (f, v) => { if (done) return; done = true; clearTimeout(to); f(v); };
+        /* Hängende Transaktion (iOS): nach einer Weile als Fehler behandeln. Schreiben ist idempotent, ein zweiter Versuch schadet nicht. */
+        const to = setTimeout(() => { try { tx.abort(); } catch (e) { /* weiter */ } fin(reject, new DOMException('IndexedDB antwortet nicht', 'TimeoutError')); }, window.__SB_IDB_TO || (mode === 'readwrite' ? 45000 : 20000));
+        let tx;
+        try { tx = this.db.transaction(stores, mode); } catch (e) { fin(reject, e); return; }
+        tx.oncomplete = () => fin(resolve, result);
+        tx.onerror = () => fin(reject, tx.error || new Error('Speicherfehler'));
+        tx.onabort = () => fin(reject, tx.error || new DOMException('Abgebrochen', 'AbortError'));
+        try { const r = fn(tx); if (r) r.onsuccess = () => { result = r.result; }; } catch (e) { try { tx.abort(); } catch (x) { /* weiter */ } fin(reject, e); }
       });
     },
+    run(store, mode, fn) { return this.tx(store, mode, (tx) => fn(tx.objectStore(store))); },
     /* Liefert die gespeicherten Zeilen, verschlüsselt ({id, iv, ct}) oder aus alten Versionen im Klartext. */
     async allRecords() {
       if (this.ls) {
@@ -751,30 +795,61 @@
         localStorage.setItem('sb_rec', JSON.stringify(rows.map((r) => ({ id: r.id, iv: b64(r.iv), ct: b64(r.ct) }))));
         return;
       }
-      const rows = await Promise.all(list.map(encRec));
-      await this.run('rec', 'readwrite', (os) => { rows.forEach((r) => os.put(r)); return null; });
+      /* Fotos: Eintrag mit Vorschaubild in 'rec', das große Bild verschlüsselt in 'blob'. */
+      /* Gelöschte Fotos: Bild bleibt bis zum nächsten Start liegen, damit „Rückgängig“ es zurückholen kann. */
+      const split = [];
+      const rows = await Promise.all(list.map((r) => {
+        if (isBigPhoto(r)) { const slim = photoSlim(r); split.push([r, slim]); return encRec(slim); }
+        return encRec(r);
+      }));
+      const blobs = await Promise.all(split.map((x) => encBlob(x[0].id, x[0].data)));
+      const stores = blobs.length ? ['rec', 'blob'] : 'rec';
+      await this.tx(stores, 'readwrite', (tx) => {
+        const os = tx.objectStore('rec');
+        rows.forEach((r) => os.put(r));
+        if (blobs.length) { const bs = tx.objectStore('blob'); blobs.forEach((b) => bs.put(b)); }
+        return null;
+      });
+      /* Im Speicher nur noch die schlanke Fassung; das Bild bleibt kurz im Cache. */
+      split.forEach(([r, slim]) => { cachePhoto(r.id, r.data); if (M.get(r.id) === r) M.set(r.id, slim); });
+    },
+    async getBlob(id) { return this.run('blob', 'readonly', (os) => os.get(id)); },
+    /* Bilder ohne lebenden Foto-Eintrag entfernen (gelöscht, auch über den Sync). */
+    async cleanBlobs() {
+      if (this.ls) return 0;
+      const keys = (await this.run('blob', 'readonly', (os) => os.getAllKeys())) || [];
+      const dead = keys.filter((k) => { const r = M.get(k); return !r || r.del || r.t !== 'photo'; });
+      if (dead.length) await this.run('blob', 'readwrite', (os) => { dead.forEach((k) => os.delete(k)); return null; });
+      return dead.length;
     },
     /* Alle Einträge mit neuem Schlüssel schreiben und den Schlüssel in einem Schritt tauschen. */
     async rekey(recs, key, info) {
       const old = Vault.key;
+      /* Fotos aus dem Blob-Speicher mit dem alten Schlüssel lesen, bevor er wechselt. */
+      const blobData = [];
+      if (!this.ls) {
+        const brows = (await this.run('blob', 'readonly', (os) => os.getAll())) || [];
+        for (const b of brows) { try { blobData.push([b.id, await decBlob(b)]); } catch (e) { console.error('Foto nicht lesbar', b.id, e); } }
+      }
       Vault.key = key;
-      let rows;
-      try { rows = await Promise.all(recs.map(encRec)); } catch (e) { Vault.key = old; throw e; }
+      let rows, blobs;
+      const inl = recs.filter(isBigPhoto);
+      try {
+        rows = await Promise.all(recs.map((r) => encRec(isBigPhoto(r) ? photoSlim(r) : r)));
+        const inlIds = new Set(inl.map((r) => r.id));
+        blobs = await Promise.all(blobData.filter((x) => !inlIds.has(x[0])).concat(inl.map((r) => [r.id, r.data])).map((x) => encBlob(x[0], x[1])));
+      } catch (e) { Vault.key = old; throw e; }
       if (this.ls) {
         localStorage.setItem('sb_rec', JSON.stringify(rows.map((r) => ({ id: r.id, iv: b64(r.iv), ct: b64(r.ct) }))));
         localStorage.setItem('sb_vault', JSON.stringify(info));
       } else {
-        await new Promise((resolve, reject) => {
-          const tx = this.db.transaction(['rec', 'meta'], 'readwrite');
-          const os = tx.objectStore('rec');
-          rows.forEach((r) => os.put(r));
-          tx.objectStore('meta').put(info, 'vault');
-          tx.oncomplete = resolve;
-          tx.onerror = () => { Vault.key = old; reject(tx.error); };
-          tx.onabort = () => { Vault.key = old; reject(tx.error || new Error('Abgebrochen')); };
-        });
+        try {
+          await this.tx(['rec', 'meta', 'blob'], 'readwrite', (tx) => { const os = tx.objectStore('rec'); rows.forEach((r) => os.put(r)); const bs = tx.objectStore('blob'); blobs.forEach((b) => bs.put(b)); tx.objectStore('meta').put(info, 'vault'); return null; });
+        } catch (e) { Vault.key = old; throw e; }
       }
+      pendingClear();
       Vault.info = info;
+      inl.forEach((r) => { cachePhoto(r.id, r.data); if (M.get(r.id) === r) M.set(r.id, photoSlim(r)); });
     },
     async loadVault() {
       if (this.ls) { try { return JSON.parse(localStorage.getItem('sb_vault') || 'null'); } catch (e) { return null; } }
@@ -794,9 +869,42 @@
     },
     async clearAll() {
       if (this.ls) { localStorage.removeItem('sb_rec'); return; }
-      await this.run('rec', 'readwrite', (os) => os.clear());
+      await this.tx(['rec', 'blob'], 'readwrite', (tx) => { tx.objectStore('rec').clear(); tx.objectStore('blob').clear(); return null; });
+      PHOTO_CACHE.clear();
     }
   };
+  /* ---------- Fotos ----------
+     Das große Bild (data) liegt getrennt im Blob-Speicher und wird erst geladen, wenn es gebraucht wird. */
+  const isBigPhoto = (r) => !!(r && r.t === 'photo' && !r.del && typeof r.data === 'string' && r.data && !Store.ls);
+  function photoSlim(r) { const o = Object.assign({}, r); o.sz = r.data.length; o.big = 1; delete o.data; return o; }
+  const PHOTO_CACHE = new Map();
+  function cachePhoto(id, d) { PHOTO_CACHE.delete(id); PHOTO_CACHE.set(id, d); while (PHOTO_CACHE.size > 8) PHOTO_CACHE.delete(PHOTO_CACHE.keys().next().value); }
+  async function photoData(p) {
+    if (!p) return '';
+    if (p.data) return p.data;
+    if (PHOTO_CACHE.has(p.id)) { const d = PHOTO_CACHE.get(p.id); cachePhoto(p.id, d); return d; }
+    if (Store.ls || !p.big) return p.thumb || '';
+    const row = await Store.getBlob(p.id);
+    if (!row) return p.thumb || '';
+    const d = await decBlob(row);
+    cachePhoto(p.id, d);
+    return d;
+  }
+  /* Bild-Tag: sofort Vorschau oder Bild aus dem Cache, das volle Bild lädt der Beobachter nach. */
+  function phImg(p, attrs) {
+    const full = p.data || PHOTO_CACHE.get(p.id);
+    return '<img src="' + esc(full || p.thumb || '') + '"' + (full ? '' : ' data-full="' + esc(p.id) + '"') + (attrs ? ' ' + attrs : '') + '>';
+  }
+  const thumbImg = (p, attrs) => (p.thumb ? '<img src="' + esc(p.thumb) + '"' + (attrs ? ' ' + attrs : '') + '>' : phImg(p, attrs));
+  function hydratePhotos(root) {
+    const list = root.matches && root.matches('img[data-full]') ? [root] : Array.from(root.querySelectorAll ? root.querySelectorAll('img[data-full]') : []);
+    list.forEach((img) => {
+      const p = M.get(img.getAttribute('data-full'));
+      img.removeAttribute('data-full');
+      if (p) photoData(p).then((d) => { if (d && img.isConnected) img.src = d; }).catch((e) => console.error(e));
+    });
+  }
+  if (window.MutationObserver) new MutationObserver((ms) => ms.forEach((m) => m.addedNodes.forEach((n) => { if (n.nodeType === 1) hydratePhotos(n); }))).observe(document.documentElement, { childList: true, subtree: true });
   const saveMeta = () => Store.saveMeta(META).catch((e) => console.error(e));
 
   const live = (t) => { const out = []; M.forEach((o) => { if (o.t === t && !o.del) out.push(o); }); return out; };
@@ -806,11 +914,89 @@
   const RL = () => cfg().reload !== false;
   function setReload(on) { return save(Object.assign(clone(cfg()), { id: 'cfg', t: 'cfg', reload: !!on })); }
 
+  /* ---------- Zwischenspeicher bei Schreibfehlern ----------
+     Klappt das Schreiben in IndexedDB nicht (bekannter iOS-Fehler), landen die Einträge verschlüsselt in localStorage
+     und werden beim nächsten Zugriff oder Start nachgetragen. Im Klartext liegt dort nie etwas. */
+  const PEND_KEY = 'sb_pending';
+  function pendingLoad() { try { const a = JSON.parse(localStorage.getItem(PEND_KEY) || '[]'); return Array.isArray(a) ? a.filter((x) => x && x.id && x.iv && x.ct) : []; } catch (e) { return []; } }
+  function pendingStore(a) { try { if (a.length) localStorage.setItem(PEND_KEY, JSON.stringify(a)); else localStorage.removeItem(PEND_KEY); } catch (e) { console.error(e); } }
+  function pendingClear() { pendingStore([]); }
+  /* Nach erfolgreichem Schreiben: ältere Zwischenstände dieser Einträge sind überholt. */
+  function pendingDrop(ids) { const a = pendingLoad(); if (!a.length) return; const set = new Set(ids); pendingStore(a.filter((x) => !set.has(x.id))); }
+  async function pendingAdd(recs) {
+    const rows = await Promise.all(recs.map(encRec));
+    const map = new Map(pendingLoad().map((x) => [x.id, x]));
+    rows.forEach((r) => map.set(r.id, { id: r.id, iv: b64(r.iv), ct: b64(r.ct) }));
+    localStorage.setItem(PEND_KEY, JSON.stringify(Array.from(map.values())));
+  }
+  /* Nachtragen. Nur Einträge, die sich mit dem aktuellen Schlüssel öffnen lassen und nicht älter als der Stand im Speicher sind. */
+  async function pendingFlush() {
+    const a = pendingLoad();
+    if (!a.length || Store.ls || !Vault.key) return 0;
+    const apply = [];
+    for (const x of a) {
+      let r = null;
+      try { r = await decRec({ id: x.id, iv: unb64(x.iv), ct: unb64(x.ct).buffer }); } catch (e) { console.error('Zwischenspeicher nicht lesbar', x.id, e); }
+      if (!r || r.id !== x.id) continue;
+      const cur = M.get(r.id);
+      if (!cur || (+r.u || 0) >= (+cur.u || 0)) { M.set(r.id, r); apply.push(r); }
+    }
+    if (apply.length) await Store.putRecords(apply);
+    const done = new Set(a.map((x) => x.iv));
+    pendingStore(pendingLoad().filter((x) => !done.has(x.iv)));
+    return apply.length;
+  }
+  let STORE_WARNED = false;
+  function storeTrouble() {
+    if (STORE_WARNED) { toast('Zwischengespeichert – wird nach dem Neustart eingetragen'); return; }
+    STORE_WARNED = true;
+    confirmDlg({ title: 'Gerätespeicher hakt', msg: 'iOS hat die Verbindung zum Speicher der App verloren. Deine Änderung ist nicht verloren: Sie liegt verschlüsselt im Zwischenspeicher und wird nach einem Neustart eingetragen.', ok: 'Jetzt neu starten', cancel: 'Später' }).then((ok) => { if (ok) lockNow(); });
+  }
+  /* Schreibt Einträge, die schon in M stehen. prev: Stand davor (für das Zurücknehmen, falls gar nichts mehr geht). */
+  async function persist(recs, prev) {
+    try {
+      await Store.putRecords(recs);
+      pendingDrop(recs.map((r) => r.id));
+      if (pendingLoad().length) pendingFlush().catch((e) => console.error(e));
+      return;
+    } catch (e) {
+      console.error(e);
+      const full = e && /quota/i.test(e.name + ' ' + e.message);
+      if (!full && !Store.ls && Vault.key) {
+        try { await pendingAdd(recs); storeTrouble(); return; } catch (x) { console.error(x); }
+      }
+      /* Nicht speicherbar: Anzeige auf den gespeicherten Stand zurücksetzen, damit nichts vorgetäuscht wird. */
+      recs.forEach((r, i) => { if (prev[i]) M.set(r.id, prev[i]); else M.delete(r.id); });
+      refresh();
+      info('Nicht gespeichert', full ? 'Der Gerätespeicher ist voll. Lösche Fotos oder andere Daten auf dem Gerät und versuche es erneut.' : 'Die Änderung ließ sich nicht speichern' + (Vault.key ? '' : ', die App ist gesperrt') + '. Schließe die App ganz, öffne sie neu und versuche es noch einmal.');
+      throw Object.assign(new Error('Nicht gespeichert'), { sbShown: true });
+    }
+  }
+  /* Listen mit eigenen IDs (Käufe, Wartung, Läufe …): gelöschte IDs merken, damit der Sync sie beim Zusammenführen nicht zurückholt. */
+  const isIdList = (v) => Array.isArray(v) && v.length > 0 && v.every((o) => o && typeof o === 'object' && typeof o.id === 'string');
+  function trackGone(prev, rec) {
+    if (!prev || rec.del) return;
+    const gone = new Set([].concat(Array.isArray(prev._x) ? prev._x : [], Array.isArray(rec._x) ? rec._x : []));
+    Object.keys(prev).forEach((k) => {
+      if (!isIdList(prev[k])) return;
+      const now = rec[k];
+      if (now != null && !Array.isArray(now)) return;
+      if (Array.isArray(now) && now.length && !isIdList(now)) return;
+      const keep = new Set((now || []).map((o) => o.id));
+      prev[k].forEach((o) => { if (!keep.has(o.id)) gone.add(o.id); });
+    });
+    /* Wiederhergestellt (Rückgängig): nicht mehr als gelöscht führen. */
+    Object.keys(rec).forEach((k) => { if (isIdList(rec[k])) rec[k].forEach((o) => gone.delete(o.id)); });
+    if (gone.size) rec._x = Array.from(gone).slice(-300);
+    else delete rec._x;
+  }
   async function save(...recs) {
     const now = Date.now();
-    recs.forEach((r) => { if (!r.id) r.id = nid(); if (!r.c) r.c = now; r.u = now; M.set(r.id, r); });
-    try { await Store.putRecords(recs); }
-    catch (e) { console.error(e); toast('Speichern fehlgeschlagen – ist der Gerätespeicher voll?'); }
+    recs.forEach((r) => { if (!r.id) r.id = nid(); });
+    const prev = recs.map((r) => M.get(r.id));
+    recs.forEach((r, i) => trackGone(prev[i], r));
+    recs.forEach((r) => { if (!r.c) r.c = now; r.u = now; M.set(r.id, r); });
+    await persist(recs, prev);
     refresh();
     return recs[0];
   }
@@ -896,6 +1082,16 @@
     const iv = rnd(12);
     const ct = await crypto.subtle.encrypt({ name: 'AES-GCM', iv, additionalData: enc8('rec:' + r.id) }, Vault.key, enc8(JSON.stringify(r)));
     return { id: r.id, iv, ct };
+  }
+  /* Großes Foto: eigene Zeile, an die Kennung gebunden. */
+  async function encBlob(id, data) {
+    const iv = rnd(12);
+    const ct = await crypto.subtle.encrypt({ name: 'AES-GCM', iv, additionalData: enc8('blob:' + id) }, Vault.key, enc8(data));
+    return { id, iv, ct };
+  }
+  async function decBlob(row, key) {
+    const pt = await crypto.subtle.decrypt({ name: 'AES-GCM', iv: row.iv instanceof Uint8Array ? row.iv : new Uint8Array(row.iv), additionalData: enc8('blob:' + row.id) }, key || Vault.key, row.ct);
+    return dec8(pt);
   }
   async function decRec(row, key) {
     if (!row || !row.ct) return row;
@@ -1195,7 +1391,7 @@
   async function wipeDevice() {
     try { if (Store.db) Store.db.close(); } catch (e) { /* weiter */ }
     await new Promise((res) => { try { const r = indexedDB.deleteDatabase('schuetzenbuch'); r.onsuccess = r.onerror = r.onblocked = () => res(); } catch (e) { res(); } });
-    ['sb_rec', 'sb_meta', 'sb_vault'].forEach((k) => { try { localStorage.removeItem(k); } catch (e) { /* weiter */ } });
+    ['sb_rec', 'sb_meta', 'sb_vault', 'sb_pending'].forEach((k) => { try { localStorage.removeItem(k); } catch (e) { /* weiter */ } });
   }
 
   /* ---------- Automatisch sperren und Sichtschutz ---------- */
@@ -1222,6 +1418,8 @@
       if (!held && away >= lockAfter() * 1000 && away > 0) { lockNow(); return; }
       veil(false);
       lastAct = Date.now();
+      /* Zurück im Vordergrund: Zwischengespeichertes nachtragen, falls der Speicher wieder geht. */
+      if (pendingLoad().length) pendingFlush().then((n) => { if (n) { refresh(); toast(plural(n, 'Änderung', 'Änderungen') + ' nachgetragen'); } }).catch((e) => console.error(e));
     });
     window.addEventListener('pagehide', () => { if (Vault.key) veil(true); });
     window.addEventListener('pageshow', () => { if (Vault.key && document.visibilityState === 'visible') veil(false); });
@@ -1263,6 +1461,9 @@
   const malOf = (x) => (x && x.mal && typeof x.mal === 'object' ? x.mal : {});
   const malCount = (x) => sum(Object.keys(malOf(x)), (k) => +malOf(x)[k] || 0);
 
+  /* Verbrauch ohne Termin (Sammelbuchung im Lager): zählt für Bestand und Waffe, aber nicht als Schießtag. */
+  const offOf = (a) => (Array.isArray(a.off) ? a.off : []).filter((x) => x && +x.qty > 0);
+  const offAll = () => memo('offall', () => { const l = []; live('ammo').forEach((a) => offOf(a).forEach((x) => l.push(Object.assign({ aid: a.id }, x)))); return l; });
   /* ---------- Waffen ---------- */
   function gunUse(gid) {
     return memo('gu' + gid, () => {
@@ -1278,7 +1479,9 @@
           if (x.mal) malRounds += +x.rounds || 0;
         });
       });
-      return { r, y, last, mal, malRounds };
+      let off = 0;
+      offAll().forEach((x) => { if (x.gid !== gid) return; off += +x.qty; r += +x.qty; if (String(x.date || '').startsWith(yr)) y += +x.qty; });
+      return { r, y, last, mal, malRounds, off };
     });
   }
   const gunRounds = (g) => (+g.start || 0) + gunUse(g.id).r;
@@ -1287,6 +1490,7 @@
     if (!validDate(date) || date >= today()) return gunRounds(g);
     let r = +g.start || 0;
     live('ses').forEach((s) => { if (validDate(s.date) && s.date <= date) sesGuns(s).forEach((x) => { if (x.gid === g.id) r += +x.rounds || 0; }); });
+    offAll().forEach((x) => { if (x.gid === g.id && validDate(x.date) && x.date <= date) r += +x.qty; });
     return r;
   }
   /* Ø Schuss pro Tag der letzten 90 Tage (für Prognosen). */
@@ -1415,7 +1619,7 @@
   }
 
   /* ---------- Lager ---------- */
-  const ammoUsed = (a) => memo('au' + a.id, () => sum(live('ses'), (s) => sum(sesGuns(s).filter((x) => x.aid === a.id), (x) => x.rounds)));
+  const ammoUsed = (a) => memo('au' + a.id, () => sum(live('ses'), (s) => sum(sesGuns(s).filter((x) => x.aid === a.id), (x) => x.rounds)) + sum(offOf(a), (x) => x.qty));
   const ammoStock = (a) => sum(buysOf(a), (b) => b.qty) - ammoUsed(a);
   const compStock = (c) => sum(buysOf(c), (b) => b.qty) - sum(usesOf(c), (u) => u.qty);
   const compUnit = (c) => (c.cat === 'Pulver' ? 'g' : 'Stk');
@@ -2668,7 +2872,7 @@
       if (r.bad) { markBad(root, fields, r.bad); return; }
       busy = true;
       try { const res = await o.onSave(r.out, root, e); if (res !== false) closeSheet(e); }
-      catch (err) { console.error(err); toast('Das hat nicht geklappt: ' + (err && err.message ? err.message : err)); }
+      catch (err) { console.error(err); if (!(err && err.sbShown)) toast('Das hat nicht geklappt: ' + (err && err.message ? err.message : err)); }
       finally { busy = false; }
     }
     return entry;
@@ -2728,14 +2932,14 @@
   /* Gespeicherte Fotos als Leiste mit Vollbildansicht. */
   function photoStrip(list) {
     if (!list.length) return '';
-    return '<div class="thumbs">' + list.map((p) => '<button type="button" class="thumb" data-act="viewPhoto:' + esc(p.id) + '" aria-label="Foto ansehen"><img src="' + esc(p.thumb || p.data) + '" alt="' + esc(p.kind || 'Foto') + '">' + (p.kind && p.kind !== 'Foto' ? '<span>' + esc(p.kind) + '</span>' : '') + '</button>').join('') + '</div>';
+    return '<div class="thumbs">' + list.map((p) => '<button type="button" class="thumb" data-act="viewPhoto:' + esc(p.id) + '" aria-label="Foto ansehen">' + thumbImg(p, 'alt="' + esc(p.kind || 'Foto') + '"') + (p.kind && p.kind !== 'Foto' ? '<span>' + esc(p.kind) + '</span>' : '') + '</button>').join('') + '</div>';
   }
   function viewPhoto(id) {
     const p = G(id);
     if (!p) return;
     const w = document.createElement('div');
     w.className = 'viewer';
-    w.innerHTML = '<div class="viewer-bar"><button type="button" class="nav-btn" data-v="close">Fertig</button><span>' + esc([p.kind, fd(p.date)].filter(Boolean).join(' · ')) + '</span><button type="button" class="nav-btn danger" data-v="del">Löschen</button></div><img src="' + esc(p.data) + '" alt="">' + (p.note ? '<p>' + esc(p.note) + '</p>' : '');
+    w.innerHTML = '<div class="viewer-bar"><button type="button" class="nav-btn" data-v="close">Fertig</button><span>' + esc([p.kind, fd(p.date)].filter(Boolean).join(' · ')) + '</span><button type="button" class="nav-btn danger" data-v="del">Löschen</button></div>' + phImg(p, 'alt=""') + (p.note ? '<p>' + esc(p.note) + '</p>' : '');
     document.body.appendChild(w);
     requestAnimationFrame(() => w.classList.add('on'));
     const close = () => { w.classList.remove('on'); setTimeout(() => w.remove(), 220); };
@@ -2797,7 +3001,7 @@
     const open = x.k ? 'showKit:' + esc(x.k.id) : 'showGun:' + esc(x.g.id);
     return '<div class="row"><span class="dot ' + x.lvl + '"></span><div class="main tap" data-act="' + open + '"><div class="t">' + esc(x.title) + '</div><div class="s">' + esc(x.g.name) + ' · ' + esc(x.rest) + '</div></div>' + btn + '</div>';
   }
-  const thumbOf = (owner) => { const p = photosOf(owner)[0]; return p ? '<img class="row-img" src="' + esc(p.thumb || p.data) + '" alt="">' : ''; };
+  const thumbOf = (owner) => { const p = photosOf(owner)[0]; return p ? thumbImg(p, 'class="row-img" alt=""') : ''; };
 
   const VIEW = {};
 
@@ -2863,8 +3067,10 @@
 
     // Vorrat
     const low = live('ammo').filter((a) => +a.min > 0 && ammoStock(a) < +a.min).sort(byName);
-    if (low.length) {
-      h += sec('Vorrat knapp') + '<div class="group">' + low.map((a) => '<button type="button" class="row" data-act="showAmmo:' + esc(a.id) + '"><span class="ico warn">' + I.box + '</span><div class="main"><div class="t">' + esc(a.name) + '</div><div class="s">Minimum ' + n0(a.min) + ' Stk</div></div><div class="end"><div class="v c-bad">' + n0(ammoStock(a)) + '</div><div class="vs">Stk</div></div>' + I.chev + '</button>').join('') + '</div>';
+    const lowC = RL() ? live('comp').filter((c) => +c.min > 0 && compStock(c) < +c.min).sort(byName) : [];
+    if (low.length || lowC.length) {
+      h += sec('Vorrat knapp') + '<div class="group">' + low.map((a) => '<button type="button" class="row" data-act="showAmmo:' + esc(a.id) + '"><span class="ico warn">' + I.box + '</span><div class="main"><div class="t">' + esc(a.name) + '</div><div class="s">Minimum ' + n0(a.min) + ' Stk</div></div><div class="end"><div class="v c-bad">' + n0(ammoStock(a)) + '</div><div class="vs">Stk</div></div>' + I.chev + '</button>').join('') +
+        lowC.map((c) => { const u = compUnit(c); return '<button type="button" class="row" data-act="showComp:' + esc(c.id) + '"><span class="ico warn">' + I.stack + '</span><div class="main"><div class="t">' + esc(c.name) + '</div><div class="s">' + esc(c.cat) + ' · Minimum ' + fq(c.min, u) + ' ' + u + '</div></div><div class="end"><div class="v c-bad">' + fq(compStock(c), u) + '</div><div class="vs">' + u + '</div></div>' + I.chev + '</button>'; }).join('') + '</div>';
     }
     if (sorted.length) h += sec('Letzte Termine', '<a class="link" href="#training">Alle</a>') + '<div class="group">' + sorted.slice(0, 3).map((s) => sesRow(s, true)).join('') + '</div>';
 
@@ -2918,7 +3124,7 @@
     const st = grpStats(g);
     const gun = G(g.gid), a = G(g.aid), l = G(g.lid);
     const ph = photosOf(g.id)[0];
-    return '<button type="button" class="row" data-act="showGrp:' + esc(g.id) + '">' + (ph ? '<img class="row-img" src="' + esc(ph.thumb || ph.data) + '" alt="">' : '<span class="ico acc">' + I.target + '</span>') +
+    return '<button type="button" class="row" data-act="showGrp:' + esc(g.id) + '">' + (ph ? thumbImg(ph, 'class="row-img" alt=""') : '<span class="ico acc">' + I.target + '</span>') +
       '<div class="main"><div class="t">' + nd(g.size, 1) + ' mm auf ' + nd(g.dist, 0) + ' m</div><div class="s">' + esc([dayMon(g.date), gun ? gun.name : '', a ? a.name : l ? loadName(l) : ''].filter(Boolean).join(' · ')) + '</div></div>' +
       '<div class="end"><div class="v">' + (st ? nfx(st.moa, 2) : '–') + '</div><div class="vs">MOA</div></div>' + I.chev + '</button>';
   }
@@ -2957,7 +3163,7 @@
       const chip = bad ? '<span class="chip bad">' + bad + ' fällig</span>' : warn ? '<span class="chip warn">' + warn + ' bald fällig</span>' : ps.length ? '<span class="chip ok">Wartung in Ordnung</span>' : '<span class="chip">Keine Wartungsteile</span>';
       const kits = gunKits(g.id).filter((k) => k.cat !== 'Magazin');
       const ph = photosOf(g.id)[0];
-      h += '<button type="button" class="gcard" data-act="showGun:' + esc(g.id) + '"><div class="gc-top">' + (ph ? '<img class="gc-img" src="' + esc(ph.thumb || ph.data) + '" alt="">' : '') + '<div style="min-width:0;flex:1"><div class="gc-n">' + esc(g.name) + '</div><div class="gc-m">' + esc([g.kind, g.cal].filter(Boolean).join(' · ')) + '</div></div><div class="gc-r"><b>' + n0(gr) + '</b><span>Schuss</span></div></div>' +
+      h += '<button type="button" class="gcard" data-act="showGun:' + esc(g.id) + '"><div class="gc-top">' + (ph ? thumbImg(ph, 'class="gc-img" alt=""') : '') + '<div style="min-width:0;flex:1"><div class="gc-n">' + esc(g.name) + '</div><div class="gc-m">' + esc([g.kind, g.cal].filter(Boolean).join(' · ')) + '</div></div><div class="gc-r"><b>' + n0(gr) + '</b><span>Schuss</span></div></div>' +
         /* Nur der dringendste Wartungspunkt mit Balken, der Rest steht in der Detailansicht. */
         (ps.length ? '<div class="gc-parts">' + ps.slice(0, 1).map((x) => '<div class="gc-p"><span>' + esc(x.p.name) + '</span><span>' + esc(String(x.st.rest).replace(' oder noch ', ' · ')) + '</span>' + progHTML(x.st.v, x.st.lvl) + '</div>').join('') + '</div>' : '') +
         '<div class="gc-foot">' + chip + (ps.length > 1 ? '<span class="gc-more">+' + (ps.length - 1) + ' weitere Punkte</span>' : '') + (kits.length ? '<span class="gc-more">' + kits.map((k) => I[KIT_ICON[k.cat]]).join('') + '</span>' : '') + '</div></button>';
@@ -3016,7 +3222,8 @@
       if (!list.length) return;
       h += sec(cat === 'Geschoss' ? 'Geschosse' : cat === 'Hülse' ? 'Hülsen' : cat) + '<div class="group">' + list.map((c) => {
         const st = compStock(c), u = compUnit(c), uc = unitCost(c);
-        return '<button type="button" class="row" data-act="showComp:' + esc(c.id) + '"><div class="main"><div class="t">' + esc(c.name) + '</div><div class="s">' + (uc != null ? eur(uc) + ' pro ' + (u === 'g' ? 'Gramm' : 'Stück') : 'kein Preis hinterlegt') + '</div></div><div class="end"><div class="v' + (st < 0 ? ' c-bad' : '') + '">' + fq(st, u) + '</div><div class="vs">' + u + '</div></div>' + I.chev + '</button>';
+        const low = +c.min > 0 && st < +c.min;
+        return '<button type="button" class="row" data-act="showComp:' + esc(c.id) + '"><div class="main"><div class="t">' + esc(c.name) + '</div><div class="s">' + (uc != null ? eur(uc) + ' pro ' + (u === 'g' ? 'Gramm' : 'Stück') : 'kein Preis hinterlegt') + '</div></div><div class="end"><div class="v' + (st < 0 || low ? ' c-bad' : '') + '">' + fq(st, u) + '</div><div class="vs">' + (low ? 'unter Minimum' : u) + '</div></div>' + I.chev + '</button>';
       }).join('') + '</div>';
     });
     return h;
@@ -3635,7 +3842,7 @@
         const ph = photosOf(id);
         const gun = G(g.gid), a = G(g.aid), l = G(g.lid), s = G(g.sid);
         let h = '';
-        if (ph.length) h += '<button type="button" class="hero-img" data-act="viewPhoto:' + esc(ph[0].id) + '"><img src="' + esc(ph[0].data) + '" alt="Trefferbild"></button>';
+        if (ph.length) h += '<button type="button" class="hero-img" data-act="viewPhoto:' + esc(ph[0].id) + '">' + phImg(ph[0], 'alt="Trefferbild"') + '</button>';
         h += '<div class="sheet-title"><h3>' + nd(g.size, 1) + ' mm auf ' + nd(g.dist, 0) + ' m</h3><p>' + esc([fd(g.date), gun ? gun.name : ''].filter(Boolean).join(' · ')) + '</p></div>';
         h += '<div class="tiles"><div class="tile"><b>' + (st ? nfx(st.moa, 2) : '–') + '</b><span>MOA</span></div><div class="tile"><b>' + (st ? nfx(st.mrad, 2) : '–') + '</b><span>mrad</span></div><div class="tile"><b>' + (g.shots ? n0(g.shots) : '–') + '</b><span>Schüsse</span></div></div>';
         const kv = [['Munition', a ? a.name : ''], ['Ladung', l ? loadName(l) : ''], ['Auf 100 m', st ? nd(st.mrad * 100, 0) + ' mm' : '']].filter((x) => x[1]);
@@ -4521,7 +4728,7 @@
   function tgtBoardHTML(t) {
     const ph = photosOf(t.id)[0], fr = t.frame || (TGT[t.kind] || TGT.ipsc).frame, def = TGT[t.kind] || TGT.ipsc;
     if (!ph) return '';
-    return '<button type="button" class="tgt-board static" data-act="viewPhoto:' + esc(ph.id) + '" aria-label="Foto der Scheibe öffnen"><img src="' + esc(ph.data) + '" alt="Scheibe"><svg viewBox="' + [fr.x0, fr.y0, fr.w, fr.h].join(' ') + '" preserveAspectRatio="none" aria-hidden="true">' + tgtLinesSVG(def, (x, y) => [x, y], 0.9) + tgtHitsSVG(t, t.hits || [], { labels: true }) + '</svg></button>';
+    return '<button type="button" class="tgt-board static" data-act="viewPhoto:' + esc(ph.id) + '" aria-label="Foto der Scheibe öffnen">' + phImg(ph, 'alt="Scheibe"') + '<svg viewBox="' + [fr.x0, fr.y0, fr.w, fr.h].join(' ') + '" preserveAspectRatio="none" aria-hidden="true">' + tgtLinesSVG(def, (x, y) => [x, y], 0.9) + tgtHitsSVG(t, Array.isArray(t.hits) ? t.hits : [], { labels: true }) + '</svg></button>';
   }
   function tgtSumHTML(t) {
     const s = tgtScore(t);
@@ -4541,7 +4748,7 @@
     const end = s.kind === 'ipsc' ? (s.hf != null ? '<div class="v">' + nfx(s.hf, 2) + '</div><div class="vs">Hit Factor</div>' : '<div class="v">' + (s.aPct != null ? n0(s.aPct) + ' %' : '–') + '</div><div class="vs">A-Anteil</div>')
       : '<div class="v">' + (s.avg != null ? nfx(s.avg, 1) : '–') + '</div><div class="vs">Ø Ring</div>';
     const sub = s.kind === 'ipsc' ? s.A + ' A · ' + s.C + ' C · ' + s.D + ' D' + (s.miss ? ' · ' + s.miss + ' Miss' : '') : plural(s.shots, 'Schuss', 'Schuss') + (s.x ? ' · ' + s.x + ' Innenzehner' : '');
-    return '<button type="button" class="row" data-act="showTgt:' + esc(t.id) + '">' + (ph ? '<img class="row-img" src="' + esc(ph.thumb || ph.data) + '" alt="">' : '<span class="ico acc">' + I.target + '</span>') +
+    return '<button type="button" class="row" data-act="showTgt:' + esc(t.id) + '">' + (ph ? thumbImg(ph, 'class="row-img" alt=""') : '<span class="ico acc">' + I.target + '</span>') +
       '<div class="main"><div class="t">' + esc(tgtTitle(t)) + '</div><div class="s">' + esc([dayMon(t.date), sub, gun ? gun.name : ''].filter(Boolean).join(' · ')) + '</div></div><div class="end">' + end + '</div>' + I.chev + '</button>';
   }
   /* Kleiner Verlauf: ein Wert je Auswertung, die letzten 20. */
@@ -4864,7 +5071,7 @@
       c.width = Math.round(fr.w * TGT_SAVE_S); c.height = Math.round(fr.h * TGT_SAVE_S);
       const cx = c.getContext('2d');
       cx.drawImage(img, 0, 0, c.width, c.height);
-      const st = { kind: t.kind, bd: +t.bd || 9, hits: (t.hits || []).map((h) => [h[0], h[1]]), hist: [], frame: fr, edit: id, rectSave: cx.getImageData(0, 0, c.width, c.height) };
+      const st = { kind: t.kind, bd: +t.bd || 9, hits: (Array.isArray(t.hits) ? t.hits : []).filter((h) => Array.isArray(h)).map((h) => [h[0], h[1]]), hist: [], frame: fr, edit: id, rectSave: cx.getImageData(0, 0, c.width, c.height) };
       TGT_ST = st;
       st.entry = openSheet({
         title: 'Treffer bearbeiten', left: { label: 'Abbrechen' }, right: { label: 'Sichern', bold: true, fn: () => { if (st.next) st.next(); } },
@@ -4872,7 +5079,7 @@
         mount: (root, e) => { st.entry = e; st.root = root.querySelector('[data-tgt]'); tgtMark(st); }
       });
     };
-    img.src = ph.data;
+    photoData(ph).then((d) => { img.src = d; }).catch(() => toast('Foto konnte nicht geladen werden'));
   }
   function showTgt(id) {
     openSheet({
@@ -5565,9 +5772,10 @@
         const ph = photosOf(id);
         const main = ph.find((p) => p.kind === 'Waffe') || ph[0];
         let h = '';
-        if (main) h += '<button type="button" class="hero-img" data-act="viewPhoto:' + esc(main.id) + '"><img src="' + esc(main.data) + '" alt="' + esc(g.name) + '"></button>';
+        if (main) h += '<button type="button" class="hero-img" data-act="viewPhoto:' + esc(main.id) + '">' + phImg(main, 'alt="' + esc(g.name) + '"') + '</button>';
         h += '<div class="sheet-title"><h3>' + esc(g.name) + '</h3><p>' + esc([pf && pf.k !== 'other' ? pf.l : g.kind, g.cal].filter(Boolean).join(' · ')) + '</p></div>';
         h += '<div class="tiles"><div class="tile"><b>' + n0(gr) + '</b><span>Schuss gesamt</span></div><div class="tile"><b>' + n0(u.y) + '</b><span>Schuss ' + new Date().getFullYear() + '</span></div><div class="tile"><b>' + (u.last ? dayMon(u.last) : '–') + '</b><span>Zuletzt benutzt</span></div></div>';
+        if (u.off) h += '<p class="fgroup-f">Enthält ' + n0(u.off) + ' Schuss ohne Termin (im Lager als Verbrauch eingetragen).</p>';
         h += '<div class="btns one"><button type="button" class="btn" data-act="maint:' + esc(id) + '">' + I.wrench + ' Wartung eintragen</button></div>';
         const al = gunAlerts(g).filter((x) => x.kind !== 'part');
         if (al.length) h += '<div class="group" style="margin-top:12px">' + al.map(alertRow).join('') + '</div>';
@@ -6572,13 +6780,33 @@
         { fields: [{ k: 'min', l: 'Mindestbestand', type: 'int', min: 0, unit: 'Stk', hint: 'Fällt der Bestand darunter, warnt die Übersicht.' }] }
       ].concat(isNew ? [{ h: 'Anfangsbestand', fields: [{ k: 'qty', l: 'Menge', type: 'int', min: 0, unit: 'Stk' }, { k: 'price', l: 'Preis dafür gesamt', type: 'num', min: 0, unit: '€' }], foot: 'Optional. Weitere Käufe trägst du später als Zugang ein.' }] : []),
       values: a ? Object.assign(clone(a), { min: a.min || '' }) : { kind: 'Fabrik' },
-      onDelete: isNew ? null : () => removeRec(a.id, 'Munition gelöscht'),
+      onDelete: isNew ? null : () => delAmmo(a.id),
       deleteLabel: 'Munitionssorte löschen',
       deleteMsg: 'Termine behalten ihre Schusszahlen. Die Sorte verschwindet aus dem Lager.',
+      mount(root) {
+        if (!isNew) return;
+        /* Selbst geladen: Bestand entsteht aus Chargen; der Anfangsbestand ist nur für schon früher geladene Patronen. */
+        const qf = root.querySelector('[data-k="qty"]').closest('.fgroup');
+        const hd = qf.previousElementSibling, ft = qf.nextElementSibling;
+        const kind = () => (root.querySelector('[data-k="kind"]') || {}).value;
+        const upd = () => {
+          const wl = kind() === 'Wiederladung';
+          if (hd && hd.classList.contains('fgroup-h')) hd.textContent = wl ? 'Schon geladene Patronen' : 'Anfangsbestand';
+          if (ft && ft.classList.contains('fgroup-f')) ft.textContent = wl ? 'Nur für Patronen, die du schon früher ohne die App geladen hast. Neue Patronen lädst du gleich im nächsten Schritt aus deinen Komponenten: Die App bucht sie ab und rechnet den Preis pro Schuss.' : 'Optional. Weitere Käufe trägst du später als Zugang ein.';
+        };
+        root.addEventListener('click', () => setTimeout(upd, 0));
+        root.addEventListener('change', upd);
+        upd();
+      },
       onSave(o) {
         if (isNew) {
           const buys = o.qty ? [{ id: nid(), date: today(), qty: o.qty, price: o.price || 0, init: 1 }] : [];
-          save({ t: 'ammo', name: o.name, cal: o.cal, kind: o.kind || 'Fabrik', min: o.min || 0, buys }).then(() => toast('Munition angelegt'));
+          const wl = (o.kind || 'Fabrik') === 'Wiederladung';
+          save({ t: 'ammo', name: o.name, cal: o.cal, kind: o.kind || 'Fabrik', min: o.min || 0, buys }).then((r) => {
+            toast('Munition angelegt');
+            /* Selbst geladen ohne Altbestand: direkt die erste Charge aus den Komponenten laden. */
+            if (wl && !o.qty) setTimeout(() => batchForm(null, { aid: r.id }), 350);
+          });
         } else save(Object.assign(clone(a), { name: o.name, cal: o.cal, kind: o.kind || 'Fabrik', min: o.min || 0 })).then(() => toast('Gespeichert'));
       }
     });
@@ -6637,7 +6865,7 @@
     openForm({
       title: 'Bestand korrigieren',
       intro: '<div class="sheet-title"><h3>' + esc(o.name) + '</h3><p>Laut App: ' + fq(cur, unit) + ' ' + unit + '</p></div>',
-      sections: [{ fields: [{ k: 'real', l: 'Tatsächlich gezählt', type: unit === 'g' ? 'num' : 'int', req: 1, min: 0, unit }], foot: 'Die Differenz wird als Korrektur gebucht und verändert die Kosten pro Schuss nicht.' }],
+      sections: [{ fields: [{ k: 'real', l: 'Tatsächlich gezählt', type: unit === 'g' ? 'num' : 'int', req: 1, min: 0, unit }], foot: 'Die Differenz wird als Korrektur gebucht und verändert die Kosten pro Schuss nicht.' + (isComp ? '' : ' Verschossen, aber kein Termin dazu? Nimm „Verbrauch ohne Termin eintragen“, dann zählt es auch bei der Waffe.') }],
       values: {},
       onSave(v) {
         const now = G(id);
@@ -6647,6 +6875,48 @@
         if (!diff) { toast('Der Bestand stimmt bereits'); return; }
         save(Object.assign(clone(now), { buys: buysOf(now).concat([{ id: nid(), date: today(), qty: diff, price: 0, corr: true }]) })).then(() => toast('Bestand auf ' + fq(v.real, unit) + ' ' + unit + ' korrigiert'));
       }
+    });
+  }
+  /* Verbrauch ohne Termin: z. B. wenn nicht mehr bekannt ist, in welchem Training was geschossen wurde. */
+  function offForm(id) {
+    const a = G(id);
+    if (!a) return;
+    const st = ammoStock(a);
+    let gid = '';
+    const last = live('ses').sort(bySesDesc).find((s) => sesGuns(s).some((x) => x.aid === id && G(x.gid)));
+    if (last) gid = sesGuns(last).find((x) => x.aid === id && G(x.gid)).gid;
+    else { const k = calKey(a.cal), m = k ? live('gun').filter((g) => calKey(g.cal) === k) : []; if (m.length === 1) gid = m[0].id; }
+    openForm({
+      title: 'Verbrauch eintragen',
+      saveLabel: 'Ausbuchen',
+      intro: '<div class="sheet-title"><h3>' + esc(a.name) + '</h3><p>Bestand laut App: ' + n0(st) + ' Stk</p></div>',
+      sections: [
+        { fields: [{ k: 'qty', l: 'Verschossen / verbraucht', type: 'int', req: 1, min: 1, unit: 'Stk' }, { k: 'date', l: 'Datum', type: 'date', req: 1 }] },
+        { fields: [{ k: 'gid', l: 'Mit welcher Waffe?', type: 'select', opts: gunOpts('– keiner Waffe zuordnen –') }, { k: 'note', l: 'Notiz', ph: 'z. B. Trainings Okt.–Dez.' }], foot: 'Zieht die Patronen vom Bestand ab und zählt sie bei der Waffe mit (Schusszahl, Wartung). Als Schießtag im Bedürfnis-Nachweis zählt das nicht.' }
+      ],
+      values: { date: today(), gid },
+      async onSave(v) {
+        const now = G(id);
+        if (!now) return;
+        const s = ammoStock(now);
+        if (v.qty > s) {
+          const ok = await confirmDlg({ title: 'Mehr als im Bestand', msg: 'Laut App sind nur ' + n0(s) + ' Patronen da. Fehlt ein Zugang? Du kannst trotzdem ' + n0(v.qty) + ' ausbuchen, der Bestand wird dann negativ.', ok: 'Trotzdem ausbuchen', cancel: 'Zurück' });
+          if (!ok) return false;
+        }
+        const g = G(v.gid);
+        await save(Object.assign(clone(now), { off: offOf(now).concat([{ id: nid(), date: v.date, qty: v.qty, gid: g ? g.id : '', note: (v.note || '').trim() }]) }));
+        toast(n0(v.qty) + ' Patronen ausgebucht' + (g ? ' · ' + g.name : ''));
+      }
+    });
+  }
+  function delOff(id, oid) {
+    const a = G(id);
+    const x = a && offOf(a).find((y) => y.id === oid);
+    if (!x) return;
+    confirmDlg({ title: 'Verbrauch löschen?', msg: fd(x.date) + ': ' + n0(x.qty) + ' Patronen kommen zurück in den Bestand' + (G(x.gid) ? ' und zählen nicht mehr bei ' + G(x.gid).name : '') + '.', ok: 'Löschen', danger: true }).then((ok) => {
+      if (!ok) return;
+      const backup = clone(a);
+      save(Object.assign(clone(a), { off: (Array.isArray(a.off) ? a.off : []).filter((y) => y.id !== oid) })).then(() => toast('Verbrauch gelöscht', 'Rückgängig', () => save(backup)));
     });
   }
   function delBuy(id, bidx) {
@@ -6670,7 +6940,7 @@
     if (!list.length) return '<div class="card c-sec" style="font-size:15px">Noch keine Zugänge.</div>';
     return '<div class="group">' + list.map((x) => {
       const b = x.b;
-      const label = b.corr ? 'Korrektur' : b.bid ? 'Selbst geladen' : b.shop || '';
+      const label = b.corr ? 'Korrektur' : b.bid ? 'Charge' : b.init ? 'Anfangsbestand' : b.shop || '';
       const per = !b.corr && +b.qty > 0 && +b.price > 0 ? eur(b.price / b.qty) + ' / ' + (unit === 'g' ? 'g' : 'Stk') : '';
       return '<div class="row"><div class="main"><div class="t">' + (b.qty > 0 ? '+' : '') + fq(b.qty, unit) + ' ' + unit + '</div><div class="s">' + esc([fd(b.date), label, per].filter(Boolean).join(' · ')) + '</div></div><div class="end"><div class="v">' + (+b.price ? eur(+b.price) : '') + '</div></div><button type="button" class="xbtn" data-act="delBuy:' + esc(o.id) + ':' + x.i + '" aria-label="Eintrag löschen">' + I.x + '</button></div>';
     }).join('') + '</div>';
@@ -6685,13 +6955,32 @@
         const st = ammoStock(a), uc = unitCost(a), low = +a.min > 0 && st < +a.min;
         let h = '<div class="sheet-title"><h3>' + esc(a.name) + '</h3><p>' + esc([a.cal, a.kind].filter(Boolean).join(' · ')) + '</p></div>';
         h += '<div class="tiles"><div class="tile' + (low || st < 0 ? ' bad' : '') + '"><b>' + n0(st) + '</b><span>Bestand' + (+a.min ? ' (min. ' + n0(a.min) + ')' : '') + '</span></div><div class="tile"><b>' + (uc != null ? eur(uc) : '–') + '</b><span>pro Schuss</span></div><div class="tile"><b>' + n0(ammoUsed(a)) + '</b><span>verschossen</span></div></div>';
-        h += '<div class="btns"><button type="button" class="btn" data-act="buy:' + esc(id) + '">' + I.plus + ' Zugang</button><button type="button" class="btn tint" data-act="corr:' + esc(id) + '">' + I.tune + ' Korrigieren</button></div>';
+        const wl = a.kind === 'Wiederladung' && RL();
+        h += wl
+          ? '<div class="btns"><button type="button" class="btn" data-act="batchAmmo:' + esc(id) + '">' + I.plus + ' Charge laden</button><button type="button" class="btn tint" data-act="corr:' + esc(id) + '">' + I.tune + ' Korrigieren</button></div>'
+          : '<div class="btns"><button type="button" class="btn" data-act="buy:' + esc(id) + '">' + I.plus + ' Zugang</button><button type="button" class="btn tint" data-act="corr:' + esc(id) + '">' + I.tune + ' Korrigieren</button></div>';
+        h += '<div class="btns one" style="margin-top:10px"><button type="button" class="btn tint" data-act="offAmmo:' + esc(id) + '">' + I.minus + ' Verbrauch ohne Termin eintragen</button></div>';
+        if (wl) {
+          const bs = buysOf(a).filter((b) => b.bid);
+          const tot = sum(bs, (b) => +b.price || 0), qn = sum(bs, (b) => +b.qty || 0);
+          if (bs.length) h += '<div class="group" style="margin-top:12px"><div class="kv"><span>Geladen in ' + plural(bs.length, 'Charge', 'Chargen') + '</span><b>' + n0(qn) + ' Patronen</b></div><div class="kv"><span>Komponenten gesamt</span><b>' + (tot ? eur(tot) : '–') + '</b></div></div>';
+          else h += note('Tipp: „Charge laden“ bucht Pulver, Geschosse, Zündhütchen und neue Hülsen aus dem Lager ab und rechnet den Preis pro Schuss. Löschst du eine Charge, kommen die Komponenten zurück.');
+        }
         const l = G(a.lid);
         if (l) h += sec('Ladung') + '<div class="group"><button type="button" class="row" data-act="showLoad:' + esc(l.id) + '"><span class="ico acc">' + I.bullet + '</span><div class="main"><div class="t">' + esc(loadName(l)) + '</div><div class="s">' + esc([l.powder, l.charge ? nd(l.charge, 2) + ' gr' : ''].filter(Boolean).join(' ')) + '</div></div>' + I.chev + '</button></div>';
-        h += secF('Zugänge') + buysListHTML(a, 'Stk');
+        h += wl
+          ? sec('Chargen') + buysListHTML(a, 'Stk') + (buysOf(a).some((b) => b.bid) ? '<p class="fgroup-f">✕ löscht eine Charge und bucht ihre Komponenten zurück ins Lager.</p>' : '') + '<div class="group" style="margin-top:8px"><button type="button" class="row" data-act="buy:' + esc(id) + '"><span class="ico acc">' + I.plus + '</span><div class="main"><div class="t">Patronen ohne Komponenten einbuchen</div><div class="s">z. B. schon früher geladen oder geschenkt</div></div>' + I.chev + '</button></div>'
+          : secF('Zugänge') + buysListHTML(a, 'Stk');
         const used = [];
-        live('ses').sort(bySesDesc).forEach((s) => { const r = sum(sesGuns(s).filter((x) => x.aid === id), (x) => x.rounds); if (r) used.push({ s, r }); });
-        if (used.length) h += secF('Verbrauch', '<span class="meta">' + used.length + ' Termine</span>') + '<div class="group">' + used.slice(0, 12).map((x) => '<button type="button" class="row" data-act="showSes:' + esc(x.s.id) + '"><div class="main"><div class="t">' + esc(x.s.disc || x.s.kind || 'Termin') + '</div><div class="s">' + fd(x.s.date) + '</div></div><div class="end"><div class="v">−' + n0(x.r) + '</div></div>' + I.chev + '</button>').join('') + '</div>';
+        live('ses').forEach((s) => { const r = sum(sesGuns(s).filter((x) => x.aid === id), (x) => x.rounds); if (r) used.push({ s, r, d: s.date, c: +s.c || 0 }); });
+        offOf(a).forEach((x) => used.push({ o: x, r: +x.qty, d: x.date, c: 0 }));
+        used.sort((x, y) => String(y.d || '').localeCompare(String(x.d || '')) || y.c - x.c);
+        const nSes = used.filter((x) => x.s).length, nOff = used.length - nSes;
+        if (used.length) h += (nOff ? sec : secF)('Verbrauch', '<span class="meta">' + esc([nSes ? plural(nSes, 'Termin', 'Termine') : '', nOff ? nOff + ' ohne Termin' : ''].filter(Boolean).join(' · ')) + '</span>') + '<div class="group">' + used.slice(0, 15).map((x) => {
+          if (x.s) return '<button type="button" class="row" data-act="showSes:' + esc(x.s.id) + '"><div class="main"><div class="t">' + esc(x.s.disc || x.s.kind || 'Termin') + '</div><div class="s">' + fd(x.s.date) + '</div></div><div class="end"><div class="v">−' + n0(x.r) + '</div></div>' + I.chev + '</button>';
+          const g = G(x.o.gid);
+          return '<div class="row"><div class="main"><div class="t">' + esc(x.o.note || 'Ohne Termin') + '</div><div class="s">' + esc([fd(x.o.date), g ? g.name : 'keine Waffe', x.o.note ? 'ohne Termin' : ''].filter(Boolean).join(' · ')) + '</div></div><div class="end"><div class="v">−' + n0(x.r) + '</div></div><button type="button" class="xbtn" data-act="delOff:' + esc(id) + ':' + esc(x.o.id) + '" aria-label="Verbrauch löschen">' + I.x + '</button></div>';
+        }).join('') + '</div>';
         return h;
       }
     });
@@ -6701,17 +6990,18 @@
     openForm({
       title: isNew ? 'Neue Komponente' : 'Komponente bearbeiten',
       sections: [
-        { fields: [{ k: 'cat', l: 'Typ', type: 'seg', opts: ['Pulver', 'Geschoss', 'Zündhütchen', 'Hülse'] }, { k: 'name', l: 'Bezeichnung', req: 1, ph: 'z. B. Vihtavuori N320' }, { k: 'notes', l: 'Notizen', ph: 'optional' }] }
+        { fields: [{ k: 'cat', l: 'Typ', type: 'seg', opts: ['Pulver', 'Geschoss', 'Zündhütchen', 'Hülse'] }, { k: 'name', l: 'Bezeichnung', req: 1, ph: 'z. B. Vihtavuori N320' }, { k: 'notes', l: 'Notizen', ph: 'optional' }] },
+        { fields: [{ k: 'min', l: 'Mindestbestand (Pulver in Gramm, sonst Stück)', type: 'num', min: 0, hint: 'Fällt der Bestand darunter, warnt die Übersicht. Beim Laden einer Charge siehst du es vorher.' }] }
       ].concat(isNew ? [{ h: 'Anfangsbestand', fields: [{ k: 'qty', l: 'Menge (Pulver in Gramm, sonst Stück)', type: 'num', min: 0 }, { k: 'price', l: 'Preis dafür gesamt', type: 'num', min: 0, unit: '€' }], foot: 'Optional. Weitere Käufe trägst du später als Zugang ein.' }] : []),
-      values: c ? clone(c) : { cat: 'Pulver' },
+      values: c ? Object.assign(clone(c), { min: c.min || '' }) : { cat: 'Pulver' },
       onDelete: isNew ? null : () => removeRec(c.id, 'Komponente gelöscht'),
       deleteLabel: 'Komponente löschen',
       onSave(o) {
         if (isNew) {
           const qty = o.cat === 'Pulver' ? o.qty : o.qty == null ? null : Math.round(o.qty);
           const buys = qty ? [{ id: nid(), date: today(), qty, price: o.price || 0, init: 1 }] : [];
-          save({ t: 'comp', cat: o.cat || 'Pulver', name: o.name, notes: o.notes, buys, use: [] }).then(() => toast('Komponente angelegt'));
-        } else save(Object.assign(clone(c), { cat: o.cat || c.cat, name: o.name, notes: o.notes })).then(() => toast('Gespeichert'));
+          save({ t: 'comp', cat: o.cat || 'Pulver', name: o.name, notes: o.notes, min: o.min || 0, buys, use: [] }).then(() => toast('Komponente angelegt'));
+        } else save(Object.assign(clone(c), { cat: o.cat || c.cat, name: o.name, notes: o.notes, min: o.min || 0 })).then(() => toast('Gespeichert'));
       }
     });
   }
@@ -6724,11 +7014,16 @@
         if (!c) { gone(e); return ''; }
         const u = compUnit(c), st = compStock(c), uc = unitCost(c);
         let h = '<div class="sheet-title"><h3>' + esc(c.name) + '</h3><p>' + esc(c.cat) + (c.notes ? ' · ' + esc(c.notes) : '') + '</p></div>';
-        h += '<div class="tiles"><div class="tile' + (st < 0 ? ' bad' : '') + '"><b>' + fq(st, u) + '</b><span>Bestand in ' + u + '</span></div><div class="tile"><b>' + (uc != null ? eur(uc) : '–') + '</b><span>pro ' + (u === 'g' ? 'Gramm' : 'Stück') + '</span></div><div class="tile"><b>' + fq(sum(usesOf(c), (x) => x.qty), u) + '</b><span>verbraucht</span></div></div>';
+        const clow = +c.min > 0 && st < +c.min;
+        h += '<div class="tiles"><div class="tile' + (st < 0 || clow ? ' bad' : '') + '"><b>' + fq(st, u) + '</b><span>Bestand in ' + u + (+c.min ? ' (min. ' + fq(c.min, u) + ')' : '') + '</span></div><div class="tile"><b>' + (uc != null ? eur(uc) : '–') + '</b><span>pro ' + (u === 'g' ? 'Gramm' : 'Stück') + '</span></div><div class="tile"><b>' + fq(sum(usesOf(c), (x) => x.qty), u) + '</b><span>verbraucht</span></div></div>';
         h += '<div class="btns"><button type="button" class="btn" data-act="buy:' + esc(id) + '">' + I.plus + ' Zugang</button><button type="button" class="btn tint" data-act="corr:' + esc(id) + '">' + I.tune + ' Korrigieren</button></div>';
         h += secF('Zugänge') + buysListHTML(c, u);
         const uses = usesOf(c).slice().sort((a, b) => String(b.date || '').localeCompare(String(a.date || '')));
-        if (uses.length) h += secF('Verbrauch beim Laden') + '<div class="group">' + uses.slice(0, 15).map((x) => { const l = G(x.lid); return '<div class="row"><div class="main"><div class="t">' + esc(l ? loadName(l) : 'Ladung gelöscht') + '</div><div class="s">' + fd(x.date) + '</div></div><div class="end"><div class="v">−' + fq(x.qty, u) + ' ' + u + '</div></div></div>'; }).join('') + '</div>';
+        if (uses.length) h += secF('Verbrauch beim Laden') + '<div class="group">' + uses.slice(0, 15).map((x) => {
+          const l = G(x.lid), b = l && (l.batches || []).find((y) => y.id === x.bid), a = b && G(b.aid);
+          const t = '<div class="main"><div class="t">' + esc(a ? a.name : l ? loadName(l) : 'Ladung gelöscht') + '</div><div class="s">' + esc([fd(x.date), b ? n0(b.qty) + ' Patronen' : ''].filter(Boolean).join(' · ')) + '</div></div><div class="end"><div class="v">−' + fq(x.qty, u) + ' ' + u + '</div></div>';
+          return '<div class="row">' + t + (b ? '<button type="button" class="xbtn" data-act="undoBatch:' + esc(l.id) + ':' + esc(b.id) + '" aria-label="Charge löschen, Komponenten zurückbuchen">' + I.x + '</button>' : '') + '</div>';
+        }).join('') + '</div>';
         return h;
       }
     });
@@ -6869,89 +7164,198 @@
     if (cat === 'Zündhütchen' && l.primer) { const t = nn(l.primer); hits = cs.filter((c) => nn(c.name).indexOf(t) >= 0 || t.indexOf(nn(c.name)) >= 0); }
     return hits.length === 1 ? hits[0].id : '';
   }
-  function batchForm(lid) {
-    const l = G(lid);
-    if (!l) return;
-    if (!(+l.charge > 0)) { info('Pulvermenge fehlt', 'Trag bei der Ladung zuerst die Pulvermenge laut Tabelle ein.'); return; }
-    const lc = l.lastComps || {};
+  /* ---------- Chargen: Komponenten abbuchen, Kosten rechnen, zurückbuchen ---------- */
+  const BATCH_COMPS = [['pw', 'Pulver', 'Pulver'], ['bu', 'Geschoss', 'Geschosse'], ['pr', 'Zündhütchen', 'Zündhütchen'], ['hu', 'Hülse', 'Neue Hülsen']];
+  /* Bedarf je Komponente für q Patronen: Pulver in Gramm aus der Ladung, sonst 1 Stück pro Patrone. */
+  const batchNeed = (l, q) => ({ pw: round(q * (+l.charge || 0) * GR_TO_G, 3), bu: q, pr: q, hu: q });
+  const loadOk = (l) => l && +l.charge > 0 && l.status !== 'Verworfen';
+  /* Text, was zurückgebucht wird. */
+  function batchCompText(b) {
+    const n = BATCH_COMPS.filter((x) => G(b[x[0]])).map((x) => x[2]);
+    return n.length ? (n.length > 1 ? n.slice(0, -1).join(', ') + ' und ' + n[n.length - 1] : n[0]) : '';
+  }
+  /* Komponenten für n Patronen einer Charge zurückbuchen. Ganze Charge: Buchungen entfernen. Teil: anteilig kürzen.
+     W sammelt die geänderten Datensätze (mehrere Chargen können dieselbe Komponente betreffen). */
+  function batchReturn(W, lid, bid, n) {
+    const get = (id) => { if (!W.has(id)) { const r = G(id); if (!r) return null; W.set(id, clone(r)); } return W.get(id); };
+    const l = get(lid);
+    if (!l) return 0;
+    const b = (Array.isArray(l.batches) ? l.batches : []).find((x) => x.id === bid);
+    if (!b) return 0;
+    const q = +b.qty || 0;
+    n = Math.min(Math.max(0, Math.floor(n)), q);
+    if (!n) return 0;
+    const full = n >= q, f = full ? 0 : (q - n) / q;
+    live('ammo').forEach((a) => {
+      if (!buysOf(a).some((x) => x.bid === bid)) return;
+      const x = get(a.id);
+      x.buys = full ? buysOf(x).filter((y) => y.bid !== bid) : buysOf(x).map((y) => (y.bid === bid ? Object.assign({}, y, { qty: q - n, price: round((+y.price || 0) * f, 2) }) : y));
+    });
+    live('comp').forEach((c) => {
+      if (!usesOf(c).some((x) => x.bid === bid)) return;
+      const x = get(c.id);
+      x.use = full ? usesOf(x).filter((y) => y.bid !== bid) : usesOf(x).map((y) => (y.bid === bid ? Object.assign({}, y, { qty: round(y.qty * f, 3) }) : y));
+    });
+    if (full && G(b.br)) { const br = get(b.br); br.loads = Math.max(0, (+br.loads || 0) - 1); }
+    l.batches = full ? l.batches.filter((x) => x.id !== bid) : l.batches.map((x) => (x.id === bid ? Object.assign({}, x, { qty: q - n, cost: round((+x.cost || 0) * f, 2), back: (+x.back || 0) + n }) : x));
+    return n;
+  }
+  /* Wie viele Patronen einer Charge sind laut Lager noch da? (Nie mehr als die Charge, nie mehr als der Bestand der Sorte.) */
+  function batchAvail(b) {
+    const a = G(b.aid);
+    return a ? Math.min(+b.qty || 0, Math.max(0, Math.floor(ammoStock(a)))) : +b.qty || 0;
+  }
+  /* lid: Ladung (aus „Laden“). opt.aid: Munitionssorte (aus dem Lager), dann wird die Ladung im Formular gewählt. */
+  function batchForm(lid, opt) {
+    opt = opt || {};
+    const pre = opt.aid ? G(opt.aid) : null;
+    const usable = live('load').filter(loadOk);
+    if (!lid) {
+      if (!usable.length) {
+        confirmDlg({ title: 'Erst eine Ladung anlegen', msg: 'Wie viel Pulver pro Patrone abgebucht wird, steht in der Ladung (mit Quelle aus der Ladetabelle). Leg sie unter „Laden“ an, dann kannst du hier Chargen laden.', ok: 'Ladung anlegen' }).then((ok) => { if (ok) loadForm(); });
+        return;
+      }
+      const k = pre ? calKey(pre.cal) : '';
+      lid = pre && loadOk(G(pre.lid)) ? pre.lid : ((k && usable.find((l) => calKey(l.cal) === k)) || usable[0]).id;
+    }
+    const l0 = G(lid);
+    if (!l0) return;
+    if (!(+l0.charge > 0)) { info('Pulvermenge fehlt', 'Trag bei der Ladung zuerst die Pulvermenge laut Tabelle ein.'); return; }
     const wl = live('ammo').filter((a) => a.kind === 'Wiederladung').sort(byName);
-    const def = wl.find((a) => a.lid === lid);
+    const defAmmo = (l) => (pre ? pre.id : (wl.find((a) => a.lid === l.id) || {}).id || 'new');
+    const defs = (l) => { const lc = l.lastComps || {}; const o = {}; BATCH_COMPS.forEach((x) => { o[x[0]] = G(lc[x[0]]) ? lc[x[0]] : x[0] === 'hu' ? '' : compGuess(x[1], l); }); o.br = G(lc.br) ? lc.br : ''; return o; };
+    const lopts = usable.slice().sort((a, b) => (pre && calKey(b.cal) === calKey(pre.cal) ? 1 : 0) - (pre && calKey(a.cal) === calKey(pre.cal) ? 1 : 0) || loadName(a).localeCompare(loadName(b), 'de')).map((l) => [l.id, loadName(l) + ' · ' + nd(l.charge, 2) + ' gr' + (l.status === 'Freigegeben' ? '' : ' (' + (l.status || 'Test') + ')')]);
+    if (!usable.some((l) => l.id === lid)) lopts.unshift([lid, loadName(l0)]);
+    const head = (l) => '<h3>' + esc(loadName(l)) + '</h3><p>' + esc(l.powder) + ' ' + nd(l.charge, 2) + ' gr' + (l.primer ? ' · ' + esc(l.primer) : '') + ' · Quelle: ' + esc(l.src) + '</p>';
+    let touched = false;
     openForm({
       title: 'Charge laden',
       saveLabel: 'Einbuchen',
-      intro: '<div class="sheet-title"><h3>' + esc(loadName(l)) + '</h3><p>' + esc(l.powder) + ' ' + nd(l.charge, 2) + ' gr · Quelle: ' + esc(l.src) + '</p></div>',
+      intro: '<div class="sheet-title" data-lhead>' + head(l0) + '</div>',
       sections: [
-        { fields: [{ k: 'date', l: 'Datum', type: 'date', req: 1 }, { k: 'qty', l: 'Anzahl Patronen', type: 'int', req: 1, min: 1, unit: 'Stk' }] },
+        { fields: (opt.aid ? [{ k: 'lid', l: 'Ladung', type: 'select', opts: lopts }] : []).concat([{ k: 'date', l: 'Datum', type: 'date', req: 1 }, { k: 'qty', l: 'Anzahl Patronen', type: 'int', req: 1, min: 1, unit: 'Stk', chips: ['50', '100', '200', '500'] }]) },
         { h: 'Ins Lager buchen', fields: [{ k: 'aid', l: 'Munitionssorte', type: 'select', opts: [['new', '+ Neue Sorte aus dieser Ladung']].concat(wl.map((a) => [a.id, a.name])) }] },
-        { h: 'Komponenten abbuchen', fields: [{ k: 'pw', l: 'Pulver', type: 'select', opts: compOpts('Pulver') }, { k: 'bu', l: 'Geschosse', type: 'select', opts: compOpts('Geschoss') }, { k: 'pr', l: 'Zündhütchen', type: 'select', opts: compOpts('Zündhütchen') }, { k: 'br', l: 'Hülsen-Charge', type: 'select', opts: brassOpts() }], foot: 'Leer lassen, was du nicht im Lager führst.' }
+        { h: 'Komponenten aus dem Lager', fields: BATCH_COMPS.map((x) => ({ k: x[0], l: x[2], type: 'select', opts: compOpts(x[1]) })).concat([{ k: 'br', l: 'Hülsen-Charge (zählt Ladungen)', type: 'select', opts: brassOpts() }]), foot: 'Was du auswählst, wird abgebucht und in den Preis gerechnet. „Neue Hülsen“ nur bei frischen Hülsen aus dem Lager, wiedergeladene Hülsen kosten nichts. Leer lassen, was du nicht im Lager führst.' }
       ],
       tail: '<div class="calc" data-calc></div>',
-      values: { date: today(), aid: def ? def.id : 'new', pw: G(lc.pw) ? lc.pw : compGuess('Pulver', l), bu: G(lc.bu) ? lc.bu : compGuess('Geschoss', l), pr: G(lc.pr) ? lc.pr : compGuess('Zündhütchen', l), br: G(lc.br) ? lc.br : '' },
+      values: Object.assign({ date: today(), qty: '', aid: defAmmo(l0), lid }, defs(l0)),
       mount(root) {
         const box = root.querySelector('[data-calc]');
+        const q$ = (k) => root.querySelector('[data-k="' + k + '"]');
+        const curL = () => G(q$('lid') ? q$('lid').value : lid) || l0;
         const upd = () => {
-          const q = parseNum(root.querySelector('[data-k="qty"]').value, true);
-          if (!(q > 0)) { box.innerHTML = '<div><span>Verbrauch</span><b>Anzahl eingeben</b></div>'; return; }
-          const g = q * l.charge * GR_TO_G;
-          let cost = 0, missing = [];
-          const line = (key, label, need, unit) => {
-            const c = G(root.querySelector('[data-k="' + key + '"]').value);
-            if (!c) return '<div><span>' + label + '</span><b>' + fq(need, unit) + ' ' + unit + '</b></div>';
-            const uc = unitCost(c);
-            if (uc != null) cost += uc * need; else missing.push(label);
-            const st = compStock(c);
-            return '<div><span>' + label + '</span><b' + (st < need ? ' class="warn"' : '') + '>' + fq(need, unit) + ' ' + unit + ' von ' + fq(st, unit) + '</b></div>';
-          };
-          let h = line('pw', 'Pulver', g, 'g') + line('bu', 'Geschosse', q, 'Stk') + line('pr', 'Zündhütchen', q, 'Stk');
-          h += '<div><span>Kosten pro Schuss</span><b>' + (cost ? 'ca. ' + eur(cost / q) : '–') + '</b></div>';
+          const l = curL();
+          const q = parseNum(q$('qty').value, true);
+          if (!(q > 0)) { box.innerHTML = '<div><span>Verbrauch und Kosten</span><b>Anzahl eingeben</b></div>'; return; }
+          const need = batchNeed(l, q);
+          let cost = 0, any = false;
+          const missing = [], low = [];
+          let h = '';
+          BATCH_COMPS.forEach((x) => {
+            const c = G(q$(x[0]).value);
+            const u = x[0] === 'pw' ? 'g' : 'Stk';
+            if (!c) { if (x[0] !== 'hu') h += '<div><span>' + x[2] + '<small>nicht abgebucht</small></span><b class="c-sec">' + fq(need[x[0]], u) + ' ' + u + '</b></div>'; return; }
+            const uc = unitCost(c), st = compStock(c);
+            if (uc != null) { cost += uc * need[x[0]]; any = true; } else missing.push(x[2]);
+            const after = st - need[x[0]];
+            if (after < 0) low.push(x[2]);
+            h += '<div><span>' + x[2] + '<small' + (after < 0 ? ' class="warn"' : '') + '>' + (after < 0 ? 'fehlen ' + fq(-after, u) : 'danach ' + fq(after, u)) + ' ' + u + '</small></span><b>−' + fq(need[x[0]], u) + ' ' + u + (uc != null ? ' · ' + eur(uc * need[x[0]]) : '') + '</b></div>' +
+              (after >= 0 && +c.min > 0 && after < +c.min ? '<div><span></span><b class="warn">danach unter Mindestbestand (' + fq(c.min, u) + ' ' + u + ')</b></div>' : '');
+          });
+          h += '<div class="sum"><span>Charge gesamt</span><b>' + (any ? eur(cost) : '–') + '</b></div><div><span>Kosten pro Schuss</span><b>' + (any ? eur(cost / q) : '–') + '</b></div>';
           if (missing.length) h += '<div><span></span><b class="warn">ohne Preis: ' + esc(missing.join(', ')) + '</b></div>';
+          if (low.length) h += '<div><span></span><b class="warn">Zu wenig im Lager: ' + esc(low.join(', ')) + '</b></div>';
           box.innerHTML = h;
         };
         root.addEventListener('input', upd);
-        root.addEventListener('change', upd);
+        root.addEventListener('change', (ev) => {
+          if (ev.target.matches('[data-k="pw"],[data-k="bu"],[data-k="pr"],[data-k="hu"],[data-k="br"]')) touched = true;
+          if (ev.target.matches('[data-k="lid"]')) {
+            const l = curL();
+            root.querySelector('[data-lhead]').innerHTML = head(l);
+            if (!touched) { const d = defs(l); Object.keys(d).forEach((k) => { q$(k).value = d[k]; }); }
+            if (!pre) q$('aid').value = defAmmo(l);
+          }
+          upd();
+        });
         upd();
       },
-      onSave(v) {
-        const cur = G(lid);
-        if (!cur) return;
-        const q = v.qty, bid = nid();
-        const per = { pw: (+cur.charge || 0) * GR_TO_G, bu: 1, pr: 1 };
+      async onSave(v) {
+        const cur = G(v.lid || lid);
+        if (!cur || !(+cur.charge > 0)) { toast('Ladung ohne Pulvermenge'); return false; }
+        const q = v.qty, bid = nid(), need = batchNeed(cur, q);
+        const short = BATCH_COMPS.filter((x) => { const c = G(v[x[0]]); return c && compStock(c) < need[x[0]]; });
+        if (short.length) {
+          const ok = await confirmDlg({ title: 'Zu wenig im Lager', msg: 'Laut Lager reicht es nicht für ' + n0(q) + ' Patronen: ' + short.map((x) => { const c = G(v[x[0]]), u = compUnit(c); return x[2] + ' (' + fq(compStock(c), u) + ' ' + u + ' da, ' + fq(need[x[0]], u) + ' ' + u + ' nötig)'; }).join(', ') + '. Fehlt ein Zugang? Du kannst trotzdem einbuchen, der Bestand wird dann negativ.', ok: 'Trotzdem einbuchen', cancel: 'Zurück' });
+          if (!ok) return false;
+        }
         let cost = 0;
         const changed = [];
-        ['pw', 'bu', 'pr'].forEach((k) => {
-          const c = G(v[k]);
+        BATCH_COMPS.forEach((x) => {
+          const c = G(v[x[0]]);
           if (!c) return;
-          const n = round(q * per[k], 3);
+          const n = need[x[0]];
           const uc = unitCost(c);
           if (uc != null) cost += uc * n;
-          changed.push(Object.assign(clone(c), { use: usesOf(c).concat([{ id: nid(), bid, date: v.date, qty: n, lid }]) }));
+          changed.push(Object.assign(clone(c), { use: usesOf(c).concat([{ id: nid(), bid, date: v.date, qty: n, lid: cur.id }]) }));
         });
         let ammo = v.aid !== 'new' ? G(v.aid) : null;
-        ammo = ammo ? clone(ammo) : { t: 'ammo', id: nid(), name: [cur.cal, cur.bullet, cur.gr ? nd(cur.gr, 1) + ' gr' : ''].filter(Boolean).join(' ') + ' (WL)', cal: cur.cal, kind: 'Wiederladung', lid, min: 0, buys: [] };
-        ammo.buys = buysOf(ammo).concat([{ id: nid(), bid, date: v.date, qty: q, price: round(cost, 2), lid }]);
+        ammo = ammo ? clone(ammo) : { t: 'ammo', id: nid(), name: [cur.cal, cur.bullet, cur.gr ? nd(cur.gr, 1) + ' gr' : ''].filter(Boolean).join(' ') + ' (WL)', cal: cur.cal, kind: 'Wiederladung', lid: cur.id, min: 0, buys: [] };
+        if (!ammo.lid) ammo.lid = cur.id;
+        ammo.buys = buysOf(ammo).concat([{ id: nid(), bid, date: v.date, qty: q, price: round(cost, 2), lid: cur.id }]);
         changed.push(ammo);
         if (G(v.br)) { const b = clone(G(v.br)); b.loads = (+b.loads || 0) + 1; changed.push(b); }
         const nl = clone(cur);
-        nl.lastComps = { pw: v.pw, bu: v.bu, pr: v.pr, br: v.br };
-        nl.batches = (Array.isArray(cur.batches) ? cur.batches : []).concat([{ id: bid, date: v.date, qty: q, aid: ammo.id, pw: v.pw, bu: v.bu, pr: v.pr, br: v.br, cost: round(cost, 2) }]);
+        nl.lastComps = { pw: v.pw, bu: v.bu, pr: v.pr, hu: v.hu, br: v.br };
+        nl.batches = (Array.isArray(cur.batches) ? cur.batches : []).concat([{ id: bid, date: v.date, qty: q, aid: ammo.id, pw: v.pw, bu: v.bu, pr: v.pr, hu: v.hu, br: v.br, cost: round(cost, 2) }]);
         changed.push(nl);
-        save.apply(null, changed).then(() => toast(n0(q) + ' Patronen eingebucht' + (cost ? ' · ' + eur(cost / q) + ' pro Schuss' : '')));
+        await save.apply(null, changed);
+        toast(n0(q) + ' Patronen eingebucht' + (cost ? ' · ' + eur(cost) + ' gesamt, ' + eur(cost / q) + ' pro Schuss' : ''));
       }
     });
   }
+  /* Charge löschen: Komponenten zurück ins Lager. Ist schon etwas verschossen, nur für den Rest. */
   function undoBatch(lid, bid) {
     const l = G(lid);
     if (!l) return;
     const b = (Array.isArray(l.batches) ? l.batches : []).find((x) => x.id === bid);
     if (!b) return;
-    confirmDlg({ title: 'Charge stornieren?', msg: n0(b.qty) + ' Patronen vom ' + fd(b.date) + ' werden aus dem Lager genommen. Pulver, Geschosse und Zündhütchen werden zurückgebucht.', ok: 'Stornieren', danger: true }).then((ok) => {
+    const q = +b.qty || 0, avail = batchAvail(b), a = G(b.aid), what = batchCompText(b);
+    if (!avail) { info('Charge schon verschossen', 'Laut Lager ist von „' + (a ? a.name : 'dieser Sorte') + '“ nichts mehr da, es gibt nichts zurückzubuchen. Stimmt der Bestand nicht, korrigiere ihn zuerst.'); return; }
+    const part = avail < q;
+    const msg = part
+      ? 'Von ' + n0(q) + ' Patronen vom ' + fd(b.date) + ' sind laut Lager noch ' + n0(avail) + ' da. Diese werden ausgebucht' + (what ? ' und ' + what + ' dafür zurückgebucht' : '') + '. Die verschossenen bleiben verbucht.'
+      : n0(q) + ' Patronen vom ' + fd(b.date) + ' werden aus dem Lager genommen.' + (what ? ' ' + what + ' kommen zurück in den Bestand.' : ' Komponenten waren keine abgebucht.');
+    confirmDlg({ title: part ? 'Rest zurückbuchen?' : 'Charge löschen?', msg, ok: part ? n0(avail) + ' zurückbuchen' : 'Löschen', danger: true }).then((ok) => {
       if (!ok) return;
-      const changed = [];
-      live('ammo').forEach((a) => { if (buysOf(a).some((x) => x.bid === bid)) changed.push(Object.assign(clone(a), { buys: buysOf(a).filter((x) => x.bid !== bid) })); });
-      live('comp').forEach((c) => { if (usesOf(c).some((x) => x.bid === bid)) changed.push(Object.assign(clone(c), { use: usesOf(c).filter((x) => x.bid !== bid) })); });
-      if (G(b.br)) { const br = clone(G(b.br)); br.loads = Math.max(0, (+br.loads || 0) - 1); changed.push(br); }
-      changed.push(Object.assign(clone(l), { batches: l.batches.filter((x) => x.id !== bid) }));
-      save.apply(null, changed).then(() => toast('Charge storniert'));
+      const W = new Map();
+      batchReturn(W, lid, bid, avail);
+      const changed = Array.from(W.values());
+      const backups = changed.map((r) => clone(G(r.id)));
+      save.apply(null, changed).then(() => toast(part ? n0(avail) + ' Patronen zurückgebucht' : 'Charge gelöscht' + (what ? ', Komponenten zurück' : ''), 'Rückgängig', () => save.apply(null, backups)));
+    });
+  }
+  /* Munitionssorte löschen: bei selbst geladenen Chargen anbieten, die Komponenten der noch vorhandenen Patronen zurückzubuchen. */
+  function delAmmo(id) {
+    const a = G(id);
+    if (!a) return;
+    let left = Math.max(0, Math.floor(ammoStock(a)));
+    const plan = [];
+    buysOf(a).map((b, i) => ({ b, i })).filter((x) => x.b.bid).sort((x, y) => String(y.b.date || '').localeCompare(String(x.b.date || '')) || y.i - x.i).forEach((x) => {
+      const l = G(x.b.lid) && (G(x.b.lid).batches || []).some((y) => y.id === x.b.bid) ? G(x.b.lid) : live('load').find((y) => (y.batches || []).some((z) => z.id === x.b.bid));
+      const n = Math.min(left, +x.b.qty || 0);
+      if (l && n > 0) { plan.push([l.id, x.b.bid, n]); left -= n; }
+    });
+    if (!plan.length) { removeRec(id, 'Munition gelöscht'); return; }
+    const n = sum(plan, (x) => x[2]);
+    confirmDlg({ title: 'Komponenten zurückbuchen?', msg: 'Von „' + a.name + '“ sind noch ' + n0(n) + ' selbst geladene Patronen da. Sollen die Komponenten dafür zurück ins Lager? Ja, wenn die Patronen nur geplant waren oder wieder zerlegt wurden.', ok: 'Zurückbuchen', cancel: 'Nein, nur löschen' }).then((ok) => {
+      if (!ok) { removeRec(id, 'Munition gelöscht'); return; }
+      const W = new Map();
+      plan.forEach((x) => batchReturn(W, x[0], x[1], x[2]));
+      W.delete(id);
+      const changed = Array.from(W.values());
+      const backups = changed.map((r) => clone(G(r.id))).concat([clone(a)]);
+      save.apply(null, changed.concat([{ id: a.id, t: a.t, c: a.c, del: true }])).then(() => toast('Gelöscht, Komponenten zurückgebucht', 'Rückgängig', () => save.apply(null, backups.map((r) => { const x = clone(r); delete x.del; return x; }))));
     });
   }
   function brassForm(b) {
@@ -7969,8 +8373,8 @@
         const list = all.filter((p) => { if (filter === 'all') return true; if (filter === 'kit') { const o = M.get(p.owner); return o && o.t === 'kit'; } return p.kind === filter; });
         let h = '<div class="hscroll" style="margin-top:4px">' + F.map((x) => '<button type="button" class="fchip" aria-pressed="' + (filter === x[0]) + '" data-gf="' + x[0] + '">' + x[1] + '</button>').join('') + '</div>';
         if (!list.length) return h + '<div style="margin-top:16px">' + emptyHTML(I.image, 'Keine Fotos', 'Fotos fügst du bei Waffen, Ausstattung und Trefferbildern hinzu. Sie landen auch in der Versicherungsliste.', '') + '</div>';
-        h += '<div class="gal">' + list.map((p) => '<button type="button" class="gal-i" data-act="viewPhoto:' + esc(p.id) + '"><img src="' + esc(p.thumb || p.data) + '" alt="' + esc(p.kind) + '" loading="lazy"><span>' + esc(ownerLabel(p)) + '</span></button>').join('') + '</div>';
-        h += note(plural(list.length, 'Foto', 'Fotos') + ' · etwa ' + nd(sum(list, (p) => String(p.data || '').length * 0.75) / 1048576, 1) + ' MB');
+        h += '<div class="gal">' + list.map((p) => '<button type="button" class="gal-i" data-act="viewPhoto:' + esc(p.id) + '">' + thumbImg(p, 'alt="' + esc(p.kind) + '" loading="lazy"') + '<span>' + esc(ownerLabel(p)) + '</span></button>').join('') + '</div>';
+        h += note(plural(list.length, 'Foto', 'Fotos') + ' · etwa ' + nd(sum(list, (p) => (+p.sz || String(p.data || '').length) * 0.75) / 1048576, 1) + ' MB');
         return h;
       },
       mount: (root, e) => root.addEventListener('click', (ev) => { const f = ev.target.closest('[data-gf]'); if (f) { filter = f.dataset.gf; e.draw(); } })
@@ -8058,7 +8462,8 @@
     // Fotoseiten
     const owners = guns.map((g) => ({ o: g, title: g.name, sub: [g.serial ? 'Seriennummer ' + g.serial : '', g.wbk].filter(Boolean).join(' · ') })).concat(kits.map((k) => ({ o: k, title: k.name, sub: [k.cat, k.serial ? 'Seriennummer ' + k.serial : ''].filter(Boolean).join(' · ') })));
     for (const ow of owners) {
-      const ph = photosOf(ow.o.id).filter((p) => String(p.data || '').indexOf('data:image/jpeg') === 0);
+      const ph = [];
+      for (const p of photosOf(ow.o.id)) { const d = await photoData(p).catch(() => ''); if (String(d).indexOf('data:image/jpeg') === 0) ph.push(Object.assign({}, p, { data: d })); }
       if (!ph.length) continue;
       newPage();
       text(ow.title, MG, y, { bold: 1, size: 15 }); y -= 16;
@@ -8212,7 +8617,7 @@
         h += '<div class="card" style="margin-top:12px;font-size:15px"><b>So bleiben ' + DEVICES + ' gleich</b><ol style="margin:8px 0 0;padding-left:20px;color:var(--sec)">' +
           '<li style="margin-bottom:6px">Bevor du auf einem Gerät weitermachst: <b style="color:var(--ink)">Laden</b> und die Datei „' + SYNC_NAME + '“ aus ' + CLOUD + ' wählen.</li>' +
           (IS_ANDROID ? '<li>Danach: <b style="color:var(--ink)">Sichern</b> → „Drive“ wählen. Google Drive legt dabei eine neue Kopie an: beim nächsten Laden die neueste nehmen, alte Kopien kannst du löschen.</li>' : IS_TOUCH ? '<li>Danach: <b style="color:var(--ink)">Sichern</b> → „In Dateien sichern“ → iCloud Drive → dieselbe Datei ersetzen.</li>' : '<li>Danach: <b style="color:var(--ink)">Sichern</b>. Am Mac landet die Datei im Download-Ordner. Zieh sie nach iCloud Drive und ersetze die alte.</li>') +
-          '</ol><p style="margin:10px 0 0;color:var(--sec)">Laden führt zusammen: Neueres gewinnt, nichts wird blind überschrieben. Löschungen werden mit übertragen.</p><p style="margin:10px 0 0;color:var(--sec)">Die Datei ist verschlüsselt. Auf einem neuen Gerät beim ersten Start „Mit Sync-Datei einrichten“ wählen und dasselbe Passwort eingeben.</p></div>';
+          '</ol><p style="margin:10px 0 0;color:var(--sec)">Laden führt zusammen: Neueres gewinnt, Löschungen werden mit übertragen. Wurde derselbe Eintrag auf beiden Geräten geändert, vereint die App Listen wie Käufe, Wartung und Läufe und sagt dir, was sie zusammengeführt hat.</p><p style="margin:10px 0 0;color:var(--sec)">Die Datei ist verschlüsselt. Auf einem neuen Gerät beim ersten Start „Mit Sync-Datei einrichten“ wählen und dasselbe Passwort eingeben.</p></div>';
         h += sec('Übersicht & Berichte') + '<div class="group">' +
           '<button type="button" class="row" data-act="expenses"><span class="ico acc">' + I.euro + '</span><div class="main"><div class="t">Ausgaben</div><div class="s">Gesamt und je Jahr, nach Bereichen</div></div>' + I.chev + '</button>' +
           '<button type="button" class="row" data-act="analytics"><span class="ico acc">' + I.chart + '</span><div class="main"><div class="t">Auswertung</div><div class="s">Verlauf, Kosten, Prognosen, Vorrat</div></div>' + I.chev + '</button>' +
@@ -8242,23 +8647,67 @@
       }
     });
   }
-  function syncPayload() {
+  /* Sync-Inhalt. Fotos kommen mit vollem Bild in die Datei (aus dem Blob-Speicher geladen), damit jedes Gerät und jede Version sie lesen kann. */
+  async function syncPayload() {
     const withPhotos = META.syncPhotos !== false;
-    return { app: 'schuetzenbuch', v: 3, exported: Date.now(), device: META.dev, records: Array.from(M.values()).filter((r) => withPhotos || r.t !== 'photo') };
+    const exported = Date.now();
+    const records = [];
+    for (const r of Array.from(M.values())) {
+      if (r.t !== 'photo') { records.push(r); continue; }
+      if (!withPhotos) continue;
+      if (r.del || r.data || !r.big) { records.push(r); continue; }
+      const o = Object.assign({}, r);
+      try { o.data = await photoData(r); } catch (e) { console.error('Foto für Sync nicht lesbar', r.id, e); o.data = r.thumb || ''; }
+      delete o.big; delete o.sz;
+      records.push(o);
+    }
+    return { app: 'schuetzenbuch', v: 3, exported, device: META.dev, records };
   }
   async function markExported(ts) { META.lastExport = ts; await saveMeta(); refresh(); }
   async function exportData() {
-    const payload = syncPayload();
+    const t0 = Date.now();
+    const payload = await syncPayload();
     /* Die Sync-Datei ist immer verschlüsselt; lesbar nur mit dem Passwort. */
     const json = await encFile(payload);
     /* Chrome auf Android teilt keine JSON-Dateien, als Text geteilt erscheint Google Drive in der Auswahl. Der Inhalt bleibt dieselbe JSON-Datei. */
     const type = IS_ANDROID ? 'text/plain' : 'application/json';
-    shareFile(new Blob([json], { type }), SYNC_NAME, type).then((ok) => {
+    const blob = new Blob([json], { type });
+    const go = () => shareFile(blob, SYNC_NAME, type).then((ok) => {
       if (!ok) { toast('Sicherung abgebrochen'); return; }
       markExported(payload.exported).then(() => toast(IS_TOUCH ? 'Gesichert' : 'Im Download-Ordner – bitte nach ' + CLOUD + ' ziehen'));
     });
+    /* Dauerte das Vorbereiten (viele Fotos), braucht Teilen einen frischen Tipp, sonst blockt der Browser. */
+    if (IS_TOUCH && Date.now() - t0 > 900) confirmDlg({ title: 'Sicherung bereit', msg: 'Die verschlüsselte Sync-Datei ist fertig (' + nd(blob.size / 1048576, 1) + ' MB).', ok: 'Sichern', cancel: 'Abbrechen', onOk: go }).then((ok) => { if (!ok) toast('Sicherung abgebrochen'); });
+    else go();
   }
   const ID_RE = /^[A-Za-z0-9_-]{1,64}$/;
+  /* Vergleich ohne Zeitstempel, Schlüssel sortiert. */
+  function canon(o) {
+    if (Array.isArray(o)) return '[' + o.map(canon).join(',') + ']';
+    if (o && typeof o === 'object') return '{' + Object.keys(o).filter((k) => k !== 'u' && k !== 'c' && !(o.t === 'photo' && (k === 'data' || k === 'big' || k === 'sz'))).sort().map((k) => JSON.stringify(k) + ':' + canon(o[k])).join(',') + '}';
+    return JSON.stringify(o === undefined ? null : o);
+  }
+  /* Auf beiden Geräten geändert: Felder vom neueren Stand, Listen mit IDs (Käufe, Wartung, Läufe, Nullungen …) vereinigt.
+     Was auf einer Seite gelöscht wurde (_x), bleibt gelöscht. */
+  function mergeRec(a, b) {
+    const newer = (+b.u || 0) >= (+a.u || 0) ? b : a, older = newer === a ? b : a;
+    const out = clone(newer);
+    const gone = new Set([].concat(Array.isArray(a._x) ? a._x : [], Array.isArray(b._x) ? b._x : []));
+    const emptyOrList = (v) => v == null || (Array.isArray(v) && (!v.length || isIdList(v)));
+    Object.keys(Object.assign({}, a, b)).forEach((k) => {
+      const x = newer[k], y = older[k];
+      if (!(isIdList(x) || isIdList(y)) || !emptyOrList(x) || !emptyOrList(y)) return;
+      const map = new Map();
+      (y || []).forEach((it) => map.set(it.id, it));
+      (x || []).forEach((it) => map.set(it.id, it));
+      const ids = (x || []).map((it) => it.id);
+      (y || []).forEach((it) => { if (ids.indexOf(it.id) < 0) ids.push(it.id); });
+      out[k] = ids.filter((id) => !gone.has(id)).map((id) => clone(map.get(id)));
+    });
+    if (gone.size) out._x = Array.from(gone).slice(-300);
+    return out;
+  }
+  const recLabel = (r) => String(r.name || r.title || r.n || (r.t === 'ses' ? 'Termin ' + fd(r.date) : r.t === 'cfg' ? 'Einstellungen' : r.date ? fd(r.date) : '') || 'Eintrag');
   function mergePayload(text) {
     let d;
     try { d = JSON.parse(String(text || '').replace(/^﻿/, '').trim()); }
@@ -8266,27 +8715,43 @@
     if (!d || d.app !== 'schuetzenbuch') throw new Error('Das ist keine Schützenbuch-Datei.');
     const recs = Array.isArray(d.records) ? d.records : Array.isArray(d.data) ? d.data : null;
     if (!recs) throw new Error('In der Datei stehen keine Einträge.');
-    const changes = [];
+    const changes = [], merged = [];
     const fileU = new Map();
     let added = 0, updated = 0;
+    /* Letzter Abgleich dieses Geräts: was danach hier UND in der Datei geändert wurde, ist ein Konflikt. */
+    const since = Math.max(+META.lastImport || 0, +META.lastExport || 0);
+    const now = Date.now();
     recs.forEach((r) => {
       if (!r || typeof r !== 'object' || typeof r.id !== 'string' || !ID_RE.test(r.id) || TYPES.indexOf(r.t) < 0) return;
       const ru = +r.u || 1;
       fileU.set(r.id, ru);
       const loc = M.get(r.id);
-      if (!loc) { if (!r.del) added++; changes.push(Object.assign({}, r, { u: ru })); }
-      else if (ru > (+loc.u || 0)) { updated++; changes.push(Object.assign({}, r, { u: ru })); }
+      if (!loc) { if (!r.del) added++; changes.push(Object.assign({}, r, { u: ru })); return; }
+      const lu = +loc.u || 0;
+      if (ru === lu) return;
+      if (since && lu > since && ru > since && !loc.del && !r.del && canon(loc) !== canon(r)) {
+        const m = mergeRec(loc, Object.assign({}, r, { u: ru }));
+        if (canon(m) !== canon(loc)) { m.u = Math.max(now, lu + 1, ru + 1); changes.push(m); merged.push(recLabel(m)); }
+        return;
+      }
+      if (ru > lu) { updated++; changes.push(Object.assign({}, r, { u: ru })); }
     });
-    return { changes, added, updated, fileU, v: +d.v || 1, photosIncluded: recs.some((r) => r && r.t === 'photo') };
+    return { changes, added, updated, merged, fileU, v: +d.v || 1, photosIncluded: recs.some((r) => r && r.t === 'photo') };
   }
   /* opts.quiet: ohne Abschlussmeldung (Beispieldaten in der Vorschau). */
   async function doImport(text, opts) {
     const r = mergePayload(await openSyncText(text));
+    const prev = r.changes.map((x) => M.get(x.id));
     r.changes.forEach((x) => M.set(x.id, x));
-    if (r.changes.length) await Store.putRecords(r.changes);
+    if (r.changes.length) await persist(r.changes, prev);
     let localNewer = 0;
     M.forEach((x) => { if (x.t === 'photo' && !r.photosIncluded) return; if (!r.fileU.has(x.id) || (+x.u || 0) > r.fileU.get(x.id)) localNewer++; });
-    const msg = r.added || r.updated ? (r.added ? r.added + ' neu' : '') + (r.added && r.updated ? ', ' : '') + (r.updated ? r.updated + ' aktualisiert' : '') : 'Alles war schon aktuell';
+    const parts = [];
+    if (r.added) parts.push(r.added + ' neu');
+    if (r.updated) parts.push(r.updated + ' aktualisiert');
+    if (r.merged.length) parts.push(r.merged.length + ' zusammengeführt');
+    let msg = parts.length ? parts.join(', ') : 'Alles war schon aktuell';
+    if (r.merged.length) msg += '.\n\nAuf beiden Geräten geändert: ' + r.merged.slice(0, 6).join(', ') + (r.merged.length > 6 ? ' und ' + (r.merged.length - 6) + ' weitere' : '') + '. Listen wie Käufe, Wartung und Läufe sind vereint, bei anderen Feldern gilt der neuere Stand. Bitte kurz prüfen';
     META.lastImport = Date.now();
     META.lastImportInfo = msg;
     await saveMeta();
@@ -8303,7 +8768,7 @@
       const f = inp.files && inp.files[0];
       if (!f) return;
       try { await doImport(await f.text()); }
-      catch (e) { info('Laden fehlgeschlagen', e && e.message ? e.message : String(e)); }
+      catch (e) { if (!(e && e.sbShown)) info('Laden fehlgeschlagen', e && e.message ? e.message : String(e)); }
     };
     inp.click();
   }
@@ -8315,7 +8780,7 @@
       sections: [{ fields: [{ k: 'j', l: 'Backup-Text', type: 'textarea', rows: 8, req: 1, mono: true, ph: '{"app":"schuetzenbuch",…}' }] }],
       async onSave(v) {
         try { await doImport(v.j); }
-        catch (e) { info('Übernahme fehlgeschlagen', e && e.message ? e.message : String(e)); return false; }
+        catch (e) { if (!(e && e.sbShown)) info('Übernahme fehlgeschlagen', e && e.message ? e.message : String(e)); return false; }
       }
     });
   }
@@ -8390,6 +8855,18 @@
   /* ================= Neu in dieser Version =================
      Nach einem Update erscheint einmal eine kurze Übersicht. Neueste Version zuerst. */
   const CHANGES = [
+    { v: '3.29.0', items: [
+      { ic: 'minus', t: 'Verbrauch ohne Termin', w: 'Lager → Munition → Sorte', d: 'Weißt du nicht mehr, in welchem Training du was geschossen hast? Trag die Menge direkt aus. Sie zählt für den Bestand und die Schusszahl der Waffe (Wartung), aber nicht als Schießtag im Bedürfnis-Nachweis.', ex: 'Beispiel: 422 Patronen GECO mit der CZ ausbuchen, Notiz „Trainings Herbst“.' }
+    ] },
+    { v: '3.28.0', items: [
+      { ic: 'stack', t: 'Selbst geladene Munition aus Komponenten', w: 'Lager → Munition', d: 'Legst du eine Sorte als Wiederladung an, lädst du direkt danach die erste Charge: Ladung wählen, Pulver, Geschosse, Zündhütchen und neue Hülsen aus dem Lager. Die App bucht sie ab und rechnet Kosten für die Charge und pro Schuss.', ex: 'Weitere Chargen über „Charge laden“ in der Sorte. ✕ an einer Charge löscht sie und bucht die Komponenten zurück, bei teils verschossenen nur für den Rest.' },
+      { ic: 'box', t: 'Mindestbestand für Komponenten', w: 'Lager → Komponenten → Bearbeiten', d: 'Fällt Pulver, Geschoss oder Zündhütchen darunter, steht es auf der Startseite unter „Vorrat knapp“. Beim Laden einer Charge siehst du es schon vorher.' }
+    ] },
+    { v: '3.27.0', items: [
+      { ic: 'shield', t: 'Speichern abgesichert', w: 'Überall', d: 'Verliert iOS die Verbindung zum Speicher der App (ein bekannter Fehler), verbindet sie sich neu. Klappt das nicht, hält sie die Änderung verschlüsselt fest und trägt sie nach dem Neustart ein. Beim Start zeigt sie dann einen Hinweis statt einer scheinbar leeren App.' },
+      { ic: 'swap', t: 'Sync führt besser zusammen', w: 'Einstellungen → Laden', d: 'Hast du denselben Eintrag auf zwei Geräten geändert, gehen Käufe, Wartung oder Läufe nicht mehr verloren. Die App vereint sie und sagt dir, was sie zusammengeführt hat.', ex: 'Beispiel: Kauf am Mac eingebucht, Bestand am Handy korrigiert – nach dem Laden ist beides da.' },
+      { ic: 'image', t: 'Schneller Start mit vielen Fotos', w: 'Beim Öffnen', d: 'Fotos liegen jetzt getrennt und werden erst geladen, wenn du sie ansiehst. Mit vielen Trefferbildern startet die App deutlich schneller und braucht weniger Arbeitsspeicher. Beim ersten Start räumt sie dafür einmal um.' }
+    ] },
     { v: '3.26.0', items: [
       { ic: 'shield', t: 'Entsperren mit Face ID, Touch ID oder Fingerabdruck', w: 'Einstellungen → Sicherheit', d: 'Die App legt dafür einen Passkey an. Gleich nach diesem Hinweis fragt sie einmal, ob du das nutzen willst. Dein Passwort bleibt gültig, für neue Geräte und die Sync-Datei brauchst du es weiter.', ex: 'Voraussetzung: iPhone/iPad ab iOS 18.4 bzw. Mac ab macOS 15 mit iCloud-Schlüsselbund, oder Android mit Chrome und Google Passwortmanager.', go: 'settings' }
     ] },
@@ -8488,7 +8965,7 @@
     mountFromBin,
     viewPhoto,
     newAmmo: () => ammoForm(),
-    showAmmo, buy: buyForm, corr: corrForm, delBuy,
+    showAmmo, buy: buyForm, corr: corrForm, delBuy, offAmmo: offForm, delOff,
     newComp: () => compForm(),
     showComp,
     newLoad: () => loadForm(),
@@ -8496,7 +8973,7 @@
     newCalc: () => calcForm(),
     showCalc, ibLadder: ibLadderForm, ibOwn: ibOwnFit, ibUseOwn: ibToggleOwn,
     calcFromLoad: (lid) => { const l = G(lid); if (!l) return; const kc = ibCalFor(l.cal), pw = ibPwFor(l.powder); calcForm(null, { cal: kc ? kc.key : '9luger', bmaker: l.bullet, btyp: 'fmj', gr: l.gr, pw: pw ? pw.id : '', charge: l.charge, col: l.oal }); },
-    showLoad, batch: batchForm, undoBatch,
+    showLoad, batch: (lid) => batchForm(lid), batchAmmo: (aid) => batchForm(null, { aid }), undoBatch,
     newChr: (lid) => chrForm(null, lid),
     showChr,
     newBrass: () => brassForm(),
@@ -8560,17 +9037,30 @@
     navigator.serviceWorker.addEventListener('controllerchange', () => { if (had) toast('Neue Version installiert', 'Neu laden', () => location.reload()); });
   }
 
+  /* Gerätespeicher beim Start nicht erreichbar (iOS-Fehler „Connection to Indexed Database server lost“). */
+  function storageErrorScreen(e) {
+    const w = lockScreenEl('<div class="lock-ico">' + I.warn + '</div><h2>Speicher nicht erreichbar</h2>' +
+      '<p>iOS gibt der App gerade keinen Zugriff auf ihren Speicher. <b>Deine Daten sind nicht weg.</b></p>' +
+      '<p>Schließe die App ganz (im App-Umschalter nach oben wischen) und öffne sie neu. Hilft das nicht, starte das Gerät neu.</p>' +
+      '<button type="button" class="btn" data-retry>Erneut versuchen</button>' +
+      '<p class="lock-hint" style="margin-top:14px">' + esc((e && e.cause && (e.cause.name + ': ' + e.cause.message)) || (e && e.message) || '') + '</p>');
+    w.querySelector('[data-retry]').addEventListener('click', () => location.reload());
+  }
+  window.addEventListener('unhandledrejection', (ev) => { if (ev.reason && ev.reason.sbShown) ev.preventDefault(); });
   async function boot() {
     if (!location.hash) history.replaceState(null, '', '#start');
     if (!(window.crypto && crypto.subtle && window.isSecureContext !== false)) {
       $('#view').innerHTML = '<div class="wrap"><p style="padding:24px 4px;font-size:17px">Dieser Browser kann hier nicht verschlüsseln. Bitte die App über https in Safari oder Chrome öffnen.</p></div>';
       return;
     }
-    await Store.open();
-    try { META = (await Store.loadMeta()) || {}; } catch (e) { META = {}; }
     let rows = [], vinfo = null, adopted = null;
-    try { rows = (await Store.allRecords()).filter((r) => r && r.id); } catch (e) { console.error(e); }
-    try { vinfo = await Store.loadVault(); } catch (e) { vinfo = null; }
+    /* Ist der Speicher nicht erreichbar, nicht so tun, als wäre die App leer: sonst sähe es aus wie ein Neustart ohne Daten. */
+    try {
+      await Store.open();
+      META = (await Store.loadMeta()) || {};
+      rows = (await Store.allRecords()).filter((r) => r && r.id);
+      vinfo = await Store.loadVault();
+    } catch (e) { console.error(e); storageErrorScreen(e); return; }
     /* Automatische Tests setzen ihr Passwort vorab; sonst fragt die App. */
     const testPw = window.__SB_TEST_PW;
     let usedPw = null;
@@ -8588,8 +9078,22 @@
       try { await Store.putRecords(plain); toast(plural(plain.length, 'Eintrag', 'Einträge') + ' verschlüsselt'); }
       catch (e) { console.error(e); toast('Verschlüsseln fehlgeschlagen – ist der Gerätespeicher voll?'); }
     }
+    /* Was beim letzten Mal nicht in den Speicher kam, jetzt nachtragen. */
+    if (pendingLoad().length) {
+      try { const n = await pendingFlush(); if (n) toast(plural(n, 'Änderung', 'Änderungen') + ' nachgetragen'); }
+      catch (e) { console.error(e); toast('Zwischengespeicherte Änderungen konnten noch nicht eingetragen werden'); }
+    }
+    /* Fotos aus älteren Versionen: großes Bild einmalig in den Blob-Speicher verschieben (schnellerer Start). */
+    const inline = [];
+    M.forEach((r) => { if (isBigPhoto(r)) inline.push(r); });
+    if (inline.length) {
+      try { for (let i = 0; i < inline.length; i += 20) await Store.putRecords(inline.slice(i, i + 20)); }
+      catch (e) { console.error('Fotos verschieben', e); }
+      PHOTO_CACHE.clear();
+    }
+    Store.cleanBlobs().catch((e) => console.error('Bilder aufräumen', e));
     if (!META.dev) { META.dev = nid(); saveMeta(); }
-    if (adopted) { try { await doImport(adopted, { quiet: true }); toast('Sync-Datei geladen'); } catch (e) { info('Laden fehlgeschlagen', e.message || String(e)); } }
+    if (adopted) { try { await doImport(adopted, { quiet: true }); toast('Sync-Datei geladen'); } catch (e) { if (!e.sbShown) info('Laden fehlgeschlagen', e.message || String(e)); } }
     initAutoLock();
     renderView();
     window.__SB.ready = true;
@@ -8602,7 +9106,7 @@
   }
 
   // Für automatische Tests
-  window.__SB = { beduerfnis, addMonths, addDays, today, gunFrom, IB, ibFit, ibRun, ibPrior, ibOwnPts, ibCoef, IB_PW, IB_CAL, IB_LD, M, UI, META: () => META, parseNum, parseCSV, guessCols, buildRuns, mergePayload, chrStats, partState, partDue, gunRounds, gunRoundsAt, kitRounds, ammoStock, compStock, unitCost, nachweisText, syncPayload, doImport, grpStats, forecastItems, openSyncText, tlTotals, tlPlan, tlDrill, TGT, tgtScore, tgtHomog, hApply, tgtRectify, tgtDetect, tgtAutoBds, tgtNew, tgtLoad, tgtFind, tgtForm, tgtRefine, tgtState: () => TGT_ST, polyOffset, TGT_IPSC_CARD };
+  window.__SB = { save, beduerfnis, addMonths, addDays, today, gunFrom, IB, ibFit, ibRun, ibPrior, ibOwnPts, ibCoef, IB_PW, IB_CAL, IB_LD, M, UI, META: () => META, parseNum, parseCSV, guessCols, buildRuns, mergePayload, chrStats, partState, partDue, gunRounds, gunRoundsAt, kitRounds, ammoStock, compStock, unitCost, nachweisText, syncPayload, doImport, grpStats, forecastItems, openSyncText, tlTotals, tlPlan, tlDrill, TGT, tgtScore, tgtHomog, hApply, tgtRectify, tgtDetect, tgtAutoBds, tgtNew, tgtLoad, tgtFind, tgtForm, tgtRefine, tgtState: () => TGT_ST, polyOffset, TGT_IPSC_CARD };
 
   boot();
 
