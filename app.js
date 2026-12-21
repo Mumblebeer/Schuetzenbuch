@@ -3,7 +3,7 @@
 'use strict';
 (function () {
   /* ================= Grundlagen ================= */
-  const VERSION = '3.29.0';
+  const VERSION = '3.30.0';
   const TYPES = ['gun', 'ses', 'ammo', 'comp', 'load', 'brass', 'chr', 'cfg', 'kit', 'grp', 'photo', 'ibc', 'exp', 'tgt', 'tdr', 'tpl'];
   const SYNC_NAME = 'Schuetzenbuch-Sync.json';
 
@@ -15,7 +15,7 @@
   const pad = (n) => String(n).padStart(2, '0');
   const isoDate = (d) => d.getFullYear() + '-' + pad(d.getMonth() + 1) + '-' + pad(d.getDate());
   const today = () => isoDate(new Date());
-  const validDate = (s) => /^\d{4}-\d{2}-\d{2}$/.test(String(s || ''));
+  const validDate = (s) => /^\d{4}-\d{2}-\d{2}$/.test(String(s || '')) && isoDate(pd(s)) === s;
   const pd = (s) => { const p = String(s || '').split('-').map(Number); return new Date(p[0] || 1970, (p[1] || 1) - 1, p[2] || 1); };
   const daysSince = (s) => (validDate(s) ? Math.round((pd(today()) - pd(s)) / 864e5) : Infinity);
   const addDays = (s, n) => { const d = pd(s); d.setDate(d.getDate() + Math.round(n)); return isoDate(d); };
@@ -42,8 +42,8 @@
   const IS_IOS = /iPhone|iPad|iPod/i.test(navigator.userAgent) || (navigator.maxTouchPoints > 1 && /Macintosh/.test(navigator.userAgent));
   const IS_ANDROID = /Android/i.test(navigator.userAgent);
   /* Beschriftung für den Ablageort der Sync-Datei: Android nutzt Google Drive, Apple-Geräte iCloud Drive. */
-  const CLOUD = IS_ANDROID ? 'Google Drive' : 'iCloud Drive';
-  const DEVICES = IS_ANDROID ? 'Handy, Tablet und PC' : 'iPhone, iPad und Mac';
+  const CLOUD = IS_ANDROID ? 'Google Drive' : /iPhone|iPad|iPod|Macintosh/.test(navigator.userAgent) ? 'iCloud Drive' : 'deinem Sync-Ordner';
+  const DEVICES = 'deine Geräte';
   const STANDALONE = window.navigator.standalone === true || (window.matchMedia && window.matchMedia('(display-mode: standalone)').matches);
 
   function parseNum(s, int) {
@@ -879,13 +879,16 @@
   function photoSlim(r) { const o = Object.assign({}, r); o.sz = r.data.length; o.big = 1; delete o.data; return o; }
   const PHOTO_CACHE = new Map();
   function cachePhoto(id, d) { PHOTO_CACHE.delete(id); PHOTO_CACHE.set(id, d); while (PHOTO_CACHE.size > 8) PHOTO_CACHE.delete(PHOTO_CACHE.keys().next().value); }
-  async function photoData(p) {
+  async function photoData(p, requireOriginal = false) {
     if (!p) return '';
     if (p.data) return p.data;
     if (PHOTO_CACHE.has(p.id)) { const d = PHOTO_CACHE.get(p.id); cachePhoto(p.id, d); return d; }
     if (Store.ls || !p.big) return p.thumb || '';
     const row = await Store.getBlob(p.id);
-    if (!row) return p.thumb || '';
+    if (!row) {
+      if (requireOriginal) throw new Error('Das Original eines Fotos fehlt. Prüfe deine Fotos oder deaktiviere „Fotos mitsichern“.');
+      return p.thumb || '';
+    }
     const d = await decBlob(row);
     cachePhoto(p.id, d);
     return d;
@@ -907,7 +910,19 @@
   if (window.MutationObserver) new MutationObserver((ms) => ms.forEach((m) => m.addedNodes.forEach((n) => { if (n.nodeType === 1) hydratePhotos(n); }))).observe(document.documentElement, { childList: true, subtree: true });
   const saveMeta = () => Store.saveMeta(META).catch((e) => console.error(e));
 
-  const live = (t) => { const out = []; M.forEach((o) => { if (o.t === t && !o.del) out.push(o); }); return out; };
+  /* Nur einmal je Ansicht nach Typ gruppieren. Aufrufer dürfen ihre Kopie sortieren. */
+  const live = (t) => {
+    const groups = memo('liveByType', () => {
+      const byType = new Map();
+      M.forEach((o) => {
+        if (o.del) return;
+        if (!byType.has(o.t)) byType.set(o.t, []);
+        byType.get(o.t).push(o);
+      });
+      return byType;
+    });
+    return (groups.get(t) || []).slice();
+  };
   const G = (id) => { if (!id) return null; const o = M.get(id); return o && !o.del ? o : null; };
   const cfg = () => G('cfg') || { id: 'cfg', t: 'cfg', disc: [] };
   /* Wiederladen ein- oder ausgeblendet (gilt auf allen Geräten, liegt im Sync). */
@@ -933,16 +948,16 @@
   async function pendingFlush() {
     const a = pendingLoad();
     if (!a.length || Store.ls || !Vault.key) return 0;
-    const apply = [];
+    const apply = [], done = new Set();
     for (const x of a) {
       let r = null;
       try { r = await decRec({ id: x.id, iv: unb64(x.iv), ct: unb64(x.ct).buffer }); } catch (e) { console.error('Zwischenspeicher nicht lesbar', x.id, e); }
       if (!r || r.id !== x.id) continue;
+      done.add(x.iv);
       const cur = M.get(r.id);
       if (!cur || (+r.u || 0) >= (+cur.u || 0)) { M.set(r.id, r); apply.push(r); }
     }
-    if (apply.length) await Store.putRecords(apply);
-    const done = new Set(a.map((x) => x.iv));
+    if (apply.length) { MEMO.clear(); await Store.putRecords(apply); }
     pendingStore(pendingLoad().filter((x) => !done.has(x.iv)));
     return apply.length;
   }
@@ -996,6 +1011,7 @@
     const prev = recs.map((r) => M.get(r.id));
     recs.forEach((r, i) => trackGone(prev[i], r));
     recs.forEach((r) => { if (!r.c) r.c = now; r.u = now; M.set(r.id, r); });
+    MEMO.clear();
     await persist(recs, prev);
     refresh();
     return recs[0];
@@ -1015,6 +1031,47 @@
     (() => { try { return JSON.parse(localStorage.getItem('sb_ui') || '{}'); } catch (e) { return {}; } })()
   );
   const saveUI = () => { try { localStorage.setItem('sb_ui', JSON.stringify(UI)); } catch (e) { /* ohne Speicher weiter */ } };
+
+  const THEMES = [['dark', 'Dunkel'], ['light', 'Hell'], ['auto', 'System']];
+  const systemDark = window.matchMedia('(prefers-color-scheme: dark)');
+  function applyTheme() {
+    const mode = UI.theme || 'dark';
+    const dark = mode === 'auto' ? systemDark.matches : mode !== 'light';
+    document.documentElement.dataset.theme = dark ? 'dark' : 'light';
+    $('meta[name="theme-color"]').content = dark ? '#17191e' : '#f1f2f6';
+    $$('[data-theme-choice]').forEach((b) => b.setAttribute('aria-pressed', String(mode === b.dataset.themeChoice)));
+  }
+  if (systemDark.addEventListener) systemDark.addEventListener('change', applyTheme);
+  else systemDark.addListener(applyTheme);
+  applyTheme();
+  const themePicker = () => '<div class="theme-picker" role="group" aria-label="Darstellung">' +
+    THEMES.map(([id, name]) => '<button type="button" data-theme-choice="' + id + '" aria-pressed="' + ((UI.theme || 'dark') === id) + '">' + name + '</button>').join('') + '</div>';
+  document.addEventListener('click', (ev) => {
+    const b = ev.target.closest('[data-theme-choice]');
+    if (b) { UI.theme = b.dataset.themeChoice; applyTheme(); saveUI(); }
+  });
+  const appMark = '<img width="80" height="80" class="app-mark" src="icons/icon-192.png" alt="">';
+
+  /* Nur die oberste Ebene nimmt Eingaben an, auch während der Animationen. */
+  const layers = [];
+  function syncLayers() {
+    const active = layers[layers.length - 1];
+    $$('.appbar, #view, #tabbar').forEach((el) => { el.inert = !!active || !window.__SB.ready; });
+    layers.forEach(({ el }) => { el.inert = el !== active.el; });
+    document.documentElement.classList.toggle('locked', !!active);
+  }
+  function pushLayer(el) {
+    layers.push({ el, returnTo: document.activeElement });
+    syncLayers();
+  }
+  function popLayer(el) {
+    const i = layers.findIndex((l) => l.el === el);
+    if (i < 0) return;
+    const [{ returnTo }] = layers.splice(i, 1);
+    el.inert = true;
+    syncLayers();
+    if (i === layers.length && returnTo.isConnected && !returnTo.closest('[inert]')) returnTo.focus({ preventScroll: true });
+  }
 
   /* ================= Tresor: Verschlüsselung und Sperre =================
      Alle Einträge liegen mit AES-256-GCM verschlüsselt im Gerätespeicher. Der Datenschlüssel ist zufällig und
@@ -1192,10 +1249,13 @@
     w.className = 'alert-wrap on';
     w.innerHTML = '<div class="alert" role="alertdialog" aria-modal="true"><div class="alert-bd"><h4>' + (offer ? 'Künftig mit ' + esc(PK_NAME) + ' entsperren?' : 'Mit ' + esc(PK_NAME) + ' entsperren') + '</h4><p data-t>Die App legt einen Passkey im ' + (IS_APPLE ? 'iCloud-Schlüsselbund' : IS_ANDROID ? 'Google Passwortmanager' : 'Passwortmanager') + ' an. Danach öffnest du sie ohne Passwort. Dein Passwort bleibt gültig, z. B. für neue Geräte.</p><p class="pk-err" data-e></p></div><div class="alert-acts"><button type="button" data-x>' + (offer ? 'Nein, danke' : 'Abbrechen') + '</button><button type="button" class="b" data-go>' + (offer ? 'Ja, einrichten' : 'Passkey anlegen') + '</button></div></div>';
     document.body.appendChild(w);
+    pushLayer(w);
+    $('[data-x]', w).focus();
     const err = (m) => { w.querySelector('[data-e]').textContent = m || ''; };
-    const close = () => { w.remove(); if (offer) { META.pkAsked = 1; saveMeta(); } };
+    const close = () => { popLayer(w); w.remove(); if (offer) { META.pkAsked = 1; saveMeta(); } };
     let cid = null, secret = null;
     const finish = async () => {
+      if (!w.isConnected) { if (secret) secret.fill(0); return; }
       close();
       const pw = pw0 != null ? pw0 : await confirmDlg({ title: 'Passwort bestätigen', msg: 'Zum Abschluss einmal dein App-Passwort.', input: 'Passwort', pw: true, ok: 'Fertig' });
       pw0 = null;
@@ -1258,33 +1318,50 @@
   function lockScreenEl(html) {
     const w = document.createElement('div');
     w.className = 'lock';
-    w.innerHTML = '<div class="lock-body">' + html + '</div>';
+    w.innerHTML = '<div class="lock-body">' + appMark + html + '</div>';
     document.body.appendChild(w);
+    pushLayer(w);
+    w.addEventListener('click', (ev) => {
+      const btn = ev.target.closest('[data-reveal]');
+      if (!btn) return;
+      const field = w.querySelector('[data-p="' + btn.dataset.reveal + '"]');
+      const visible = field.type === 'password';
+      field.type = visible ? 'text' : 'password';
+      btn.setAttribute('aria-pressed', String(visible));
+      btn.setAttribute('aria-label', visible ? 'Passwort verbergen' : 'Passwort anzeigen');
+    });
     requestAnimationFrame(() => w.classList.add('on'));
     return w;
   }
-  const pwField = (k, label, ac, ph) => '<label class="lock-f"><span>' + esc(label) + '</span><input type="password" data-p="' + k + '" autocomplete="' + ac + '" autocapitalize="off" spellcheck="false" placeholder="' + esc(ph || '') + '"></label>';
+  const eye = svgI('<path d="M2 12s3.7-7 10-7 10 7 10 7-3.7 7-10 7S2 12 2 12Z"/><circle cx="12" cy="12" r="3"/><path class="slash" d="M3 3l18 18"/>');
+  const pwField = (k, label, ac, ph) => '<div class="lock-f"><label for="pw-' + k + '">' + esc(label) + '</label><div class="lock-input">' +
+    I.lock + '<input id="pw-' + k + '" type="password" data-p="' + k + '" autocomplete="' + ac + '" autocapitalize="off" spellcheck="false" placeholder="' + esc(ph || '') + '">' +
+    '<button type="button" data-reveal="' + k + '" aria-label="Passwort anzeigen" aria-pressed="false">' + eye + '</button></div></div>';
   function pwHint(pw) {
     const s = String(pw || '');
     if (!s) return '';
     if (s.length < PW_MIN) return 'Mindestens ' + PW_MIN + ' Zeichen.';
     const kinds = [/[a-zäöüß]/, /[A-ZÄÖÜ]/, /[0-9]/, /[^A-Za-z0-9äöüÄÖÜß]/].filter((r) => r.test(s)).length;
-    return s.length >= 16 || (s.length >= 12 && kinds >= 3) ? 'Stark.' : 'Geht, länger ist besser: ein Satz aus vier, fünf Wörtern.';
+    return s.length >= 16 || (s.length >= 12 && kinds >= 3) ? 'Stark.' : 'Tipp: Ein längerer Satz ist leichter zu merken.';
   }
   /* Erster Start oder Update: Passwort festlegen oder mit verschlüsselter Sync-Datei einrichten. */
   function setupScreen(hasData) {
     return new Promise((resolve) => {
       const w = lockScreenEl(
-        '<div class="lock-ico">' + I.shield + '</div><h2>Daten schützen</h2>' +
-        '<p>Seriennummern, WBK-Daten und Fotos verschlüsselt die App mit deinem Passwort. Ohne Passwort kann niemand sie lesen, auch nicht in der Sync-Datei.</p>' +
+        '<h2>Schützenbuch</h2>' +
+        '<p>Dein Passwort verschlüsselt deine Einträge und Fotos auf diesem Gerät.</p>' +
         (hasData ? '<p><b>Deine vorhandenen Einträge werden dabei verschlüsselt.</b></p>' : '') +
         '<form data-setup novalidate><input type="text" name="username" value="Schützenbuch" autocomplete="username" hidden>' +
-        pwField('a', 'Passwort', 'new-password', 'mindestens ' + PW_MIN + ' Zeichen') + '<p class="lock-hint" data-hint></p>' + pwField('b', 'Wiederholen', 'new-password') +
-        '<label class="lock-chk"><input type="checkbox" data-ok><span>Ich habe mir das Passwort notiert. Ohne Passwort sind die Daten verloren, es gibt keine Hintertür.</span></label>' +
-        '<p class="lock-err" data-err></p><button type="submit" class="btn">Verschlüsseln und starten</button></form>' +
-        (hasData ? '' : '<button type="button" class="btn tint lock-alt" data-from>Mit Sync-Datei einrichten</button>'));
+        pwField('a', 'Passwort', 'new-password', 'Mindestens ' + PW_MIN + ' Zeichen') + '<p class="lock-hint" data-hint aria-live="polite"></p>' + pwField('b', 'Passwort bestätigen', 'new-password', 'Passwort wiederholen') +
+        '<label class="lock-chk"><input type="checkbox" data-ok><span>Ich habe mein Passwort notiert. Ohne Passwort kann ich meine Daten nicht wiederherstellen.</span></label>' +
+        '<p class="lock-err" role="alert" data-err></p><button type="submit" class="btn">Verschlüsseln und starten ' + svgI('<path d="M4 12h16m-7-7 7 7-7 7"/>') + '</button></form>' +
+        (hasData ? '' : '<button type="button" class="btn tint lock-alt" data-from>' + I.down + ' Mit Sync-Datei einrichten</button>'));
       const err = (m) => { w.querySelector('[data-err]').textContent = m || ''; };
-      w.querySelector('[data-p="a"]').addEventListener('input', (ev) => { w.querySelector('[data-hint]').textContent = pwHint(ev.target.value); });
+      const first = $('[data-p="a"]', w), second = $('[data-p="b"]', w);
+      $('form', w).addEventListener('input', () => {
+        err('');
+        $('[data-hint]', w).textContent = second.value && first.value !== second.value ? 'Die Passwörter stimmen noch nicht überein.' : pwHint(first.value);
+      });
       w.querySelector('[data-setup]').addEventListener('submit', async (ev) => {
         ev.preventDefault();
         const a = w.querySelector('[data-p="a"]').value, b = w.querySelector('[data-p="b"]').value;
@@ -1301,15 +1378,17 @@
       });
       const from = w.querySelector('[data-from]');
       if (from) from.addEventListener('click', () => {
-        holdLock();
         const inp = document.createElement('input');
         inp.type = 'file'; inp.hidden = true;
         document.body.appendChild(inp);
+        inp.addEventListener('cancel', () => inp.remove(), { once: true });
         inp.addEventListener('change', async () => {
           const f = inp.files && inp.files[0];
           inp.remove();
           if (!f) return;
-          const d = parseMaybe(await f.text());
+          let d;
+          try { d = parseMaybe(await f.text()); }
+          catch (e) { err('Die Datei konnte nicht gelesen werden. Bitte wähle sie erneut aus.'); return; }
           if (!d || d.app !== 'schuetzenbuch' || !d.enc) { err('Das ist keine verschlüsselte Schützenbuch-Sync-Datei.'); return; }
           const pw = await askPassword('Passwort der Sync-Datei', 'Das Passwort, mit dem du auf dem anderen Gerät verschlüsselt hast. Es gilt danach auch hier.');
           if (pw == null) return;
@@ -1317,6 +1396,7 @@
           try {
             const key = await vaultOpen(d.enc, pw);
             const inner = await decFile(d, key);
+            mergePayload(inner); // Erst prüfen, dann das Gerät mit der Datei einrichten.
             Vault.key = key; Vault.info = d.enc;
             await Store.saveVault(d.enc);
             closeLock(w); resolve({ adopted: inner, pw });
@@ -1329,17 +1409,18 @@
   function busyBtn(w, on, label) {
     const b = w.querySelector('button[type="submit"]');
     if (!b) return;
-    if (on) { b.dataset.l = b.textContent; b.textContent = label; b.disabled = true; } else { b.textContent = b.dataset.l || b.textContent; b.disabled = false; }
+    if (on) { b.dataset.l = b.innerHTML; b.textContent = label; } else if (b.dataset.l) b.innerHTML = b.dataset.l;
+    $$('button, input', w).forEach((ctl) => { ctl.disabled = on; });
   }
-  function closeLock(w) { w.classList.remove('on'); setTimeout(() => w.remove(), 220); }
+  function closeLock(w) { popLayer(w); w.classList.remove('on'); setTimeout(() => w.remove(), 220); }
   /* Entsperren beim Start. Nach mehreren Fehlversuchen wartet die App immer länger. */
   function unlockScreen(info) {
     return new Promise((resolve) => {
       const w = lockScreenEl(
-        '<div class="lock-ico">' + I.lock + '</div><h2>Gesperrt</h2><p>' + (info.pk && pkAvailable() ? 'Entsperre mit ' + esc(PK_NAME) + ' oder mit deinem Passwort.' : 'Gib dein Passwort ein, um das Schützenbuch zu öffnen.') + '</p>' +
+        '<h2>Schützenbuch</h2><p>' + (info.pk && pkAvailable() ? 'Entsperre mit ' + esc(PK_NAME) + ' oder mit deinem Passwort.' : 'Gib dein Passwort ein, um dein Schützenbuch zu öffnen.') + '</p>' +
         (info.pk && pkAvailable() ? '<button type="button" class="btn lock-pk" data-pk>' + I.shield + ' Mit ' + esc(PK_NAME) + ' entsperren</button><p class="lock-err" data-pkerr></p><p class="lock-or">oder mit Passwort</p>' : '') +
         '<form data-unlock novalidate><input type="text" name="username" value="Schützenbuch" autocomplete="username" hidden>' + pwField('a', 'Passwort', 'current-password') +
-        '<p class="lock-err" data-err></p><button type="submit" class="btn">Entsperren</button></form>' +
+        '<p class="lock-err" role="alert" data-err></p><button type="submit" class="btn">Entsperren</button></form>' +
         '<button type="button" class="lock-link" data-forgot>Passwort vergessen?</button>');
       const inp = w.querySelector('[data-p="a"]'), err = (m) => { w.querySelector('[data-err]').textContent = m || ''; };
       const pkb = w.querySelector('[data-pk]');
@@ -1425,7 +1506,18 @@
     window.addEventListener('pageshow', () => { if (Vault.key && document.visibilityState === 'visible') veil(false); });
     ['pointerdown', 'keydown', 'scroll', 'touchstart'].forEach((t) => document.addEventListener(t, () => { lastAct = Date.now(); }, { passive: true, capture: true }));
     /* Programmgesteuerte Dateiauswahl zählt als Halten */
-    document.addEventListener('click', (ev) => { const t = ev.target; if (t && t.matches && t.matches('input[type="file"]')) holdLock(); }, true);
+    document.addEventListener('click', (ev) => {
+      const t = ev.target;
+      if (!t.matches('input[type="file"]')) return;
+      holdLock();
+      const release = () => {
+        t.removeEventListener('change', release);
+        t.removeEventListener('cancel', release);
+        if (document.visibilityState === 'visible') Vault.hold = 0;
+      };
+      t.addEventListener('change', release);
+      t.addEventListener('cancel', release);
+    }, true);
     /* Ohne Bedienung sperrt die App nach 10 Minuten, auch wenn sie offen bleibt */
     setInterval(() => { if (Vault.key && document.visibilityState === 'visible' && Date.now() - lastAct > 10 * 60 * 1000) lockNow(); }, 15000);
   }
@@ -1441,8 +1533,8 @@
         if (v.n1 !== v.n2) { toast('Die neuen Passwörter sind nicht gleich.'); return false; }
         try {
           const info = await vaultRewrap(Vault.info, v.old, v.n1);
-          Vault.info = info;
           await Store.saveVault(info);
+          Vault.info = info;
           toast('Passwort geändert. Bitte neu sichern.');
         } catch (e) { toast(e.message === 'Falsches Passwort' ? 'Das bisherige Passwort stimmt nicht.' : 'Ändern fehlgeschlagen'); return false; }
       }
@@ -2591,7 +2683,7 @@
   document.addEventListener('toggle', (ev) => { const d = ev.target; if (d && d.matches && d.matches('details.fold')) { UI.folds = UI.folds || {}; UI.folds[d.dataset.fold] = d.open; } }, true);
   const emptyHTML = (icon, title, text, btns) => '<div class="card empty"><div class="ico acc">' + icon + '</div><h4>' + esc(title) + '</h4><p>' + esc(text) + '</p>' + (btns ? '<div class="btns">' + btns + '</div>' : '') + '</div>';
   const segHTML = (key, opts, cls) => '<div class="seg' + (cls ? ' ' + cls : '') + '" role="tablist">' + opts.map((o) => '<button type="button" role="tab" aria-selected="' + (UI[key] === o[0]) + '" data-act="seg:' + key + ':' + o[0] + '">' + esc(o[1]) + '</button>').join('') + '</div>';
-  const hbtn = (act, icon, label, acc) => '<button type="button" class="ibtn' + (acc ? ' acc' : '') + '" data-act="' + act + '" aria-label="' + esc(label) + '">' + icon + '</button>';
+  const hbtn = (act, icon, label, acc) => '<button type="button" title="' + esc(label) + '" class="ibtn' + (acc ? ' acc' : '') + '" data-act="' + act + '" aria-label="' + esc(label) + '">' + icon + '</button>';
   const note = (txt, cls) => '<p class="c-sec small-note' + (cls ? ' ' + cls : '') + '">' + esc(txt) + '</p>';
   const progHTML = (v, lvl) => '<div class="prog ' + lvl + '"><i style="width:' + Math.min(100, Math.max(0, Math.round(v * 100))) + '%"></i></div>';
 
@@ -2644,9 +2736,18 @@
         '</div><div class="alert-acts">' + (o.cancel === false ? '' : '<button type="button" data-r="0">' + esc(o.cancel || 'Abbrechen') + '</button>') +
         '<button type="button" data-r="1" class="' + (o.danger ? 'danger' : 'b') + '">' + esc(o.ok || 'OK') + '</button></div></div>';
       document.body.appendChild(w);
-      requestAnimationFrame(() => w.classList.add('on'));
+      pushLayer(w);
+      requestAnimationFrame(() => {
+        w.classList.add('on');
+        (w.querySelector('input') || w.querySelector('button')).focus({ preventScroll: true });
+      });
+      w.addEventListener('keydown', (ev) => {
+        if (ev.key === 'Enter' && ev.target.matches('input') && !ev.isComposing) {
+          ev.preventDefault(); w.querySelector('[data-r="1"]').click();
+        }
+      });
       let closed = false;
-      const done = (v) => { if (closed) return; closed = true; ALERT = null; w.classList.remove('on'); setTimeout(() => w.remove(), 200); resolve(v); };
+      const done = (v) => { if (closed) return; closed = true; ALERT = null; popLayer(w); w.classList.remove('on'); setTimeout(() => w.remove(), 200); resolve(v); };
       w.addEventListener('click', (ev) => {
         const b = ev.target.closest('[data-r]');
         if (!b) return;
@@ -2679,15 +2780,23 @@
     };
     entry.setTitle = (t) => { wrap.querySelector('.sheet-nav h2').textContent = t; };
     SHEETS.push(entry);
+    pushLayer(wrap);
     entry.draw();
     sheetDrag(entry);
-    wrap.querySelector('[data-sheet="left"]').addEventListener('click', () => (opt.left && opt.left.fn ? opt.left.fn(entry) : closeSheet(entry)));
+    wrap.querySelector('[data-sheet="left"]').addEventListener('click', async () => {
+      if (opt.left && opt.left.fn) { opt.left.fn(entry); return; }
+      if (opt.form && entry.dirty && !(await confirmDlg({ title: 'Eingaben verwerfen?', msg: 'Deine Änderungen sind noch nicht gespeichert.', ok: 'Verwerfen', cancel: 'Weiter bearbeiten', danger: true }))) return;
+      closeSheet(entry);
+    });
     const rb = wrap.querySelector('[data-sheet="right"]');
     if (rb) rb.addEventListener('click', () => opt.right.fn(entry));
     wrap.querySelector('.backdrop').addEventListener('click', () => { if (!opt.form) closeSheet(entry); });
-    document.documentElement.classList.add('locked');
-    requestAnimationFrame(() => requestAnimationFrame(() => wrap.classList.add('on')));
-    if (!IS_TOUCH && opt.form) setTimeout(() => { const f = entry.el.querySelector('input:not([type=hidden]):not([type=checkbox]):not([type=file]),select,textarea'); if (f) f.focus(); }, 320);
+    requestAnimationFrame(() => requestAnimationFrame(() => {
+      if (!SHEETS.includes(entry)) return;
+      wrap.classList.add('on');
+      if (!wrap.inert && !wrap.contains(document.activeElement)) $('.nav-btn.l', wrap).focus({ preventScroll: true });
+    }));
+    if (!IS_TOUCH && opt.form) setTimeout(() => { if (wrap.inert || entry.el.contains(document.activeElement)) return; const f = entry.el.querySelector('input:not([type=hidden]):not([type=checkbox]):not([type=file]),select,textarea'); if (f) f.focus(); }, 320);
     return entry;
   }
   /* Wischen nach unten schließt ein Blatt wie unter iOS: am Kopf oder, wenn der Inhalt ganz oben steht, im Inhalt.
@@ -2737,7 +2846,7 @@
     SHEETS.splice(i, 1);
     e.wrap.classList.remove('on');
     setTimeout(() => e.wrap.remove(), 340);
-    if (!SHEETS.length) document.documentElement.classList.remove('locked');
+    popLayer(e.wrap);
   }
   const closeAllSheets = () => { while (SHEETS.length) closeSheet(SHEETS[SHEETS.length - 1]); };
   const gone = (e) => setTimeout(() => closeSheet(e), 0);
@@ -2799,7 +2908,7 @@
         const n = parseNum(inp.value, inp.dataset.num === 'int');
         if (Number.isNaN(n) && !bad) bad = { k, msg: inp.dataset.num === 'int' ? 'muss eine ganze Zahl sein' : 'ist keine gültige Zahl' };
         out[k] = Number.isNaN(n) ? null : n;
-      } else out[k] = inp.value.trim();
+      } else out[k] = inp.type === 'password' ? inp.value : inp.value.trim();
     });
     if (!bad) {
       for (const f of fields) {
@@ -2814,7 +2923,19 @@
   function markBad(root, fields, bad) {
     const fld = root.querySelector('[data-f="' + bad.k + '"]');
     const f = fields.find((x) => x.k === bad.k);
-    if (fld) { fld.classList.add('invalid'); fld.scrollIntoView({ block: 'center', behavior: 'smooth' }); }
+    if (fld) {
+      fld.classList.add('invalid');
+      const input = fld.querySelector('input:not([type="hidden"]), select, textarea, button');
+      let msg = fld.querySelector('.field-error');
+      if (!msg) { msg = document.createElement('small'); msg.id = 'error-' + (++FID); msg.className = 'field-error'; fld.appendChild(msg); }
+      msg.textContent = (f ? f.l : 'Dieses Feld') + ' ' + bad.msg + '.';
+      if (input) {
+        input.setAttribute('aria-invalid', 'true');
+        input.setAttribute('aria-errormessage', msg.id);
+        input.focus({ preventScroll: true });
+      }
+      fld.scrollIntoView({ block: 'center', behavior: matchMedia('(prefers-reduced-motion: reduce)').matches ? 'instant' : 'smooth' });
+    }
     toast((f ? f.l : 'Ein Feld') + ' ' + bad.msg);
   }
   /* Gemeinsame Bedienlogik für Formulare (Segmente, Chips, Löschen). */
@@ -2841,7 +2962,14 @@
           .then((ok) => { if (ok) { closeSheet(e); o.onDelete(); } });
       }
     });
-    root.addEventListener('input', (ev) => { const f = ev.target.closest && ev.target.closest('.fld'); if (f) f.classList.remove('invalid'); });
+    root.addEventListener('input', (ev) => {
+      const f = ev.target.closest('.fld');
+      if (f) {
+        f.classList.remove('invalid');
+        $$('[aria-invalid]', f).forEach((el) => { el.removeAttribute('aria-invalid'); el.removeAttribute('aria-errormessage'); });
+      }
+      e.dirty = true;
+    });
   }
   function sectionsHTML(sections, vals) {
     return sections.map((s) =>
@@ -2871,9 +2999,12 @@
       const r = collectFields(root, fields);
       if (r.bad) { markBad(root, fields, r.bad); return; }
       busy = true;
+      const submitButton = $('[data-sheet="right"]', e.wrap);
+      submitButton.disabled = true;
+      submitButton.setAttribute('aria-busy', 'true');
       try { const res = await o.onSave(r.out, root, e); if (res !== false) closeSheet(e); }
       catch (err) { console.error(err); if (!(err && err.sbShown)) toast('Das hat nicht geklappt: ' + (err && err.message ? err.message : err)); }
-      finally { busy = false; }
+      finally { busy = false; submitButton.disabled = false; submitButton.removeAttribute('aria-busy'); }
     }
     return entry;
   }
@@ -2914,6 +3045,7 @@
     else inp.multiple = true;
     inp.style.display = 'none';
     document.body.appendChild(inp);
+    inp.addEventListener('cancel', () => inp.remove(), { once: true });
     inp.addEventListener('change', async () => {
       const files = Array.from(inp.files || []);
       inp.remove();
@@ -2941,8 +3073,9 @@
     w.className = 'viewer';
     w.innerHTML = '<div class="viewer-bar"><button type="button" class="nav-btn" data-v="close">Fertig</button><span>' + esc([p.kind, fd(p.date)].filter(Boolean).join(' · ')) + '</span><button type="button" class="nav-btn danger" data-v="del">Löschen</button></div>' + phImg(p, 'alt=""') + (p.note ? '<p>' + esc(p.note) + '</p>' : '');
     document.body.appendChild(w);
-    requestAnimationFrame(() => w.classList.add('on'));
-    const close = () => { w.classList.remove('on'); setTimeout(() => w.remove(), 220); };
+    pushLayer(w);
+    requestAnimationFrame(() => { w.classList.add('on'); $('button', w).focus(); });
+    const close = () => { popLayer(w); w.classList.remove('on'); setTimeout(() => w.remove(), 220); };
     w.addEventListener('click', (ev) => {
       const b = ev.target.closest('[data-v]');
       if (!b) { if (ev.target === w) close(); return; }
@@ -2970,12 +3103,14 @@
 
   function renderView() {
     const tab = curTab();
+    document.body.dataset.tab = tab;
     document.documentElement.classList.toggle('no-reload', !RL());
     if (!RL() && UI.lagerSeg === 'comp') UI.lagerSeg = 'ammo';
     if (RL() && UI.lagerSeg === 'chrono') UI.lagerSeg = 'ammo';
     $('#title').textContent = TITLES[tab];
     $('#hdr-actions').innerHTML = HDR[tab]();
     $('#view').innerHTML = VIEW[tab]();
+    if (tab === 'training' && UI.trainSeg === 'list') filterTraining();
     $$('#tabbar a').forEach((a) => a.setAttribute('aria-current', a.dataset.tab === tab ? 'page' : 'false'));
   }
   function refresh() { MEMO.clear(); renderView(); refreshSheets(); }
@@ -3015,16 +3150,35 @@
     const ry = sum(sy, sesRounds);
     const guns = live('gun');
     const fresh = !guns.length && !ss.length && !live('ammo').length;
-    let sinceTxt = '–', sinceLbl = 'noch kein Termin';
-    if (last) { const d = daysSince(last.date); sinceTxt = d === 0 ? 'Heute' : d === 1 ? 'Gestern' : n0(d) + ' Tage'; sinceLbl = d <= 1 ? 'letzter Termin' : 'seit dem letzten Termin'; }
-
-    let h = '<div class="band"><div class="wrap">' +
-      '<div class="hero-big">' + n0(ry) + '</div><div class="hero-lbl">Schuss in ' + y + '</div>' +
-      '<div class="hero-stats"><div><b>' + n0(sy.length) + '</b><span>Termine ' + y + '</span></div><div><b>' + sinceTxt + '</b><span>' + sinceLbl + '</span></div><div><b>' + (sy.length ? n0(ry / sy.length) : '–') + '</b><span>Ø Schuss pro Termin</span></div></div>' +
-      '<button type="button" class="btn" data-act="newSes">' + I.plus + ' Termin eintragen</button>' +
-      '<div class="quick"><button type="button" data-act="maintPick">' + I.wrench + '<span>Wartung</span></button><button type="button" data-act="newGrp">' + I.target + '<span>Trefferbild</span></button><button type="button" data-act="newChr">' + I.gauge + '<span>Chrono</span></button><button type="button" data-act="analytics">' + I.chart + '<span>Auswertung</span></button></div>' +
-      '</div></div><div class="wrap">' +
-      '<button type="button" class="search search-btn" data-act="search"><span>' + I.search + '</span><em>Suchen in Waffen, Munition' + (RL() ? ', Ladungen' : ', Terminen') + ' …</em></button>';
+    const elapsed = last ? daysSince(last.date) : -1;
+    const sinceTxt = !last ? '–' : elapsed === 0 ? 'Heute' : elapsed === 1 ? 'Gestern' : dayMon(last.date);
+    const now = new Date();
+    const monthKey = (d) => d.getFullYear() + '-' + pad(d.getMonth() + 1);
+    const months = Array.from({ length: 12 }, (_, i) => ({ d: new Date(y, now.getMonth() - 11 + i, 1), c: 0, r: 0 }));
+    const byMonth = new Map(months.map((m) => [monthKey(m.d), m]));
+    for (const s of ss) {
+      const m = byMonth.get(String(s.date || '').slice(0, 7));
+      if (m) { m.c++; m.r += sesRounds(s); }
+    }
+    const mx = Math.max(1, ...months.map((m) => m.r));
+    const sel = Number.isInteger(UI.chartSel) && UI.chartSel >= 0 && UI.chartSel < 12 ? UI.chartSel : 11;
+    const sm = months[sel];
+    const chart = '<section class="summary-chart"><div class="summary-caption">Letzte 12 Monate</div>' +
+      '<div class="chart-read" aria-live="polite"><b>' + n0(sm.r) + '</b><em>Schuss · ' + plural(sm.c, 'Termin', 'Termine') + '</em><small>' + MONL[sm.d.getMonth()] + ' ' + sm.d.getFullYear() + '</small></div>' +
+      '<div class="chart">' + months.map((m, i) => '<button type="button" data-act="chart:' + i + '" aria-pressed="' + (i === sel) +
+        '" data-count="' + m.c + '" data-rounds="' + m.r + '" data-month="' + MONL[m.d.getMonth()] + ' ' + m.d.getFullYear() +
+        '" aria-label="' + MONL[m.d.getMonth()] + ' ' + m.d.getFullYear() + ', ' + n0(m.r) + ' Schuss, ' + plural(m.c, 'Termin', 'Termine') + '"><span class="col"><i class="' + (m.r ? 'has' : '') + '" style="height:' +
+        (m.r ? Math.max(5, Math.round((m.r / mx) * 100)) : 3) + '%"></i></span>' + MON[m.d.getMonth()] + '</button>').join('') + '</div></section>';
+    let h = '<div class="wrap dashboard"><div class="summary' + (!ss.length ? ' welcome' : '') + '">' +
+      '<section class="annual"><div class="summary-caption">' + I.target + ' Trainingsjahr ' + y + '</div>' +
+      '<div class="hero-big">' + n0(ry) + ' <span>Schuss</span></div>' +
+      '<div class="hero-stats"><div><b>' + n0(sy.length) + '</b><span>Termine</span></div><div><b>' + (sy.length ? n0(ry / sy.length) : '–') + '</b><span>Ø Schuss</span></div><div><b>' + sinceTxt + '</b><span>Letzter Termin</span></div></div>' +
+      '<button type="button" class="btn" data-act="newSes">' + I.plus + ' Termin eintragen</button></section>' +
+      (ss.length ? chart : '<div class="welcome-mark" aria-hidden="true">' + I.target + '</div>') + '</div>' +
+      '<div class="quick">' + [['maintPick', 'wrench', 'Wartung'], ['newGrp', 'target', 'Trefferbild'], ['newChr', 'gauge', 'Chrono'], ['analytics', 'chart', 'Auswertung']].map(([act, ic, name]) =>
+        '<button type="button" data-act="' + act + '">' + I[ic] + '<span>' + name + '</span></button>').join('') + '</div>' +
+      '<button type="button" class="search search-btn" data-act="search"><span>' + I.search + '</span><em>Schützenbuch durchsuchen</em><kbd>' + (IS_APPLE ? '⌘ K' : 'Strg K') + '</kbd></button>' +
+      '<div class="home-columns"><div>';
 
     if ((IS_IOS || IS_ANDROID) && !STANDALONE && !UI.hideInstall) {
       const how = IS_IOS ? 'In Safari unten auf Teilen tippen, dann „Zum Home-Bildschirm“.' : window.__bip ? 'Ein Tipp genügt, Chrome legt das Symbol auf den Startbildschirm.' : 'In Chrome oben rechts auf ⋮ tippen, dann „App installieren“ oder „Zum Startbildschirm hinzufügen“.';
@@ -3044,26 +3198,17 @@
       const al = [];
       guns.forEach((g) => gunAlerts(g).forEach((x) => al.push(x)));
       al.sort((a, b) => b.v - a.v);
-      h += sec('Wartung', al.length ? '<a class="link" href="#waffen">Alle Waffen</a>' : '');
+      h += sec('Wartung', al.length ? '<button type="button" class="link" data-act="allGuns">Alle Waffen</button>' : '');
       h += al.length
         ? '<div class="group">' + al.slice(0, 3).map(alertRow).join('') + '</div>' + (al.length > 3 ? note('Weitere ' + (al.length - 3) + ' Hinweise bei den Waffen.') : '')
         : '<div class="group"><div class="row"><span class="ico ok">' + I.check + '</span><div class="main"><div class="t">Alles im grünen Bereich</div><div class="s">Keine Wartung fällig</div></div></div></div>';
     }
 
-    // 12-Monats-Diagramm
-    const months = [];
-    const now = new Date();
-    for (let i = 11; i >= 0; i--) {
-      const d = new Date(now.getFullYear(), now.getMonth() - i, 1);
-      const k = d.getFullYear() + '-' + pad(d.getMonth() + 1) + '-';
-      const m = ss.filter((s) => String(s.date || '').startsWith(k));
-      months.push({ d, c: m.length, r: sum(m, sesRounds) });
-    }
-    const mx = Math.max.apply(null, [1].concat(months.map((m) => m.r)));
-    const sel = UI.chartSel >= 0 && UI.chartSel < 12 ? UI.chartSel : 11;
-    const sm = months[sel];
-    h += sec('Letzte 12 Monate', '<button type="button" class="link" data-act="analytics">Auswertung</button>') + '<div class="card"><div class="chart-read"><b>' + n0(sm.r) + '</b><em>Schuss · ' + plural(sm.c, 'Termin', 'Termine') + '</em><small>' + MONL[sm.d.getMonth()] + ' ' + sm.d.getFullYear() + '</small></div>' +
-      '<div class="chart">' + months.map((m, i) => '<button type="button" data-act="chart:' + i + '" aria-pressed="' + (i === sel) + '" aria-label="' + MONL[m.d.getMonth()] + ' ' + m.d.getFullYear() + ': ' + n0(m.r) + ' Schuss"><span class="col"><i class="' + (m.r ? 'has' : '') + '" style="height:' + (m.r ? Math.max(5, Math.round((m.r / mx) * 100)) : 3) + '%"></i></span>' + MON[m.d.getMonth()].charAt(0) + '</button>').join('') + '</div></div>';
+    h += expHomeRow() + '</div><div>';
+    if (fresh) h += sec('Entdecken') + '<div class="group">' +
+      '<button type="button" class="row" data-act="goLib"><span class="ico acc">' + I.doc + '</span><div class="main"><div class="t">Trainingsbibliothek</div><div class="s">Pläne und Übungen ansehen</div></div>' + I.chev + '</button>' +
+      '<button type="button" class="row" data-act="history"><span class="ico">' + I.clock + '</span><div class="main"><div class="t">Verlauf</div><div class="s">Alle Einträge in zeitlicher Reihenfolge</div></div>' + I.chev + '</button>' +
+      '<button type="button" class="row" data-act="expenses"><span class="ico">' + I.euro + '</span><div class="main"><div class="t">Ausgaben</div><div class="s">Kosten erfassen und vergleichen</div></div>' + I.chev + '</button></div>';
 
     // Vorrat
     const low = live('ammo').filter((a) => +a.min > 0 && ammoStock(a) < +a.min).sort(byName);
@@ -3072,19 +3217,19 @@
       h += sec('Vorrat knapp') + '<div class="group">' + low.map((a) => '<button type="button" class="row" data-act="showAmmo:' + esc(a.id) + '"><span class="ico warn">' + I.box + '</span><div class="main"><div class="t">' + esc(a.name) + '</div><div class="s">Minimum ' + n0(a.min) + ' Stk</div></div><div class="end"><div class="v c-bad">' + n0(ammoStock(a)) + '</div><div class="vs">Stk</div></div>' + I.chev + '</button>').join('') +
         lowC.map((c) => { const u = compUnit(c); return '<button type="button" class="row" data-act="showComp:' + esc(c.id) + '"><span class="ico warn">' + I.stack + '</span><div class="main"><div class="t">' + esc(c.name) + '</div><div class="s">' + esc(c.cat) + ' · Minimum ' + fq(c.min, u) + ' ' + u + '</div></div><div class="end"><div class="v c-bad">' + fq(compStock(c), u) + '</div><div class="vs">' + u + '</div></div>' + I.chev + '</button>'; }).join('') + '</div>';
     }
-    if (sorted.length) h += sec('Letzte Termine', '<a class="link" href="#training">Alle</a>') + '<div class="group">' + sorted.slice(0, 3).map((s) => sesRow(s, true)).join('') + '</div>';
+    if (sorted.length) h += sec('Letzte Termine', '<button type="button" class="link" data-act="allSessions">Alle Termine</button>') + '<div class="group">' + sorted.slice(0, 3).map((s) => sesRow(s, true)).join('') + '</div>';
+    h += '</div></div>';
 
     // Leistung: zuletzt trainierte Drills mit Bestzeit
     const pd3 = perfData().drills.slice(0, 2);
-    h += expHomeRow();
     if (pd3.length) h += sec('Leistung', '<button type="button" class="link" data-act="perfOpen">Alle Drills</button>') + '<div class="group">' + pd3.map(drillRow).join('') + '</div>';
 
-    if (M.size) {
+    if (Array.from(M.values()).some((r) => r.t !== 'cfg')) {
       const ch = changesSinceExport();
       const lvl = !META.lastExport ? 'bad' : ch ? 'warn' : 'ok';
       /* Sicherung nur zeigen, wenn sie gebraucht wird: nie gesichert, viele Änderungen oder länger als eine Woche her. */
       const due = lvl === 'bad' || (lvl === 'warn' && (ch >= 10 || Date.now() - META.lastExport > 7 * 864e5));
-      if (due) h += sec('Sicherung') + '<div class="group"><button type="button" class="row" data-act="settings"><span class="ico ' + lvl + '">' + I.up + '</span><div class="main"><div class="t">' + (META.lastExport ? 'In ' + (IS_ANDROID ? 'Google Drive' : 'iCloud') + ' gesichert ' + relTime(META.lastExport) : 'Noch nicht gesichert') + '</div><div class="s">' + (ch ? plural(ch, 'Änderung', 'Änderungen') + ' seitdem' : 'Alles gesichert') + '</div></div>' + I.chev + '</button></div>';
+      if (due) h += sec('Sicherung') + '<div class="group"><button type="button" class="row" data-act="settings"><span class="ico ' + lvl + '">' + I.up + '</span><div class="main"><div class="t">' + (META.lastExport ? 'Letzte Sicherung ' + relTime(META.lastExport) : 'Noch nicht gesichert') + '</div><div class="s">' + (ch ? plural(ch, 'Änderung', 'Änderungen') + ' seitdem' : 'Alles gesichert') + '</div></div>' + I.chev + '</button></div>';
     }
     return h + '</div>';
   };
@@ -3095,15 +3240,56 @@
     h += UI.trainSeg === 'lib' ? libView() : UI.trainSeg === 'nw' ? nachweisView() : UI.trainSeg === 'groups' ? groupsView() : UI.trainSeg === 'perf' ? perfView() : trainList();
     return h + '</div>';
   };
+  // Der Suchtext bleibt nur für die aktuelle Sitzung im Arbeitsspeicher.
+  let trainQuery = '', trainYear = '';
+  function filterTraining() {
+    const field = $('[data-training-filter]');
+    if (!field) return;
+    const terms = optKey(trainQuery).split(' ').filter(Boolean);
+    let count = 0;
+    $$('.train-month').forEach((group) => {
+      let n = 0, rounds = 0;
+      $$('[data-act^="showSes:"]', group).forEach((row) => {
+        const s = G(row.dataset.act.slice(8));
+        if (!s) return;
+        const key = trainQuery ? memo('trainQuery:' + s.id, () => {
+          const names = sesGuns(s).map((x) => [(G(x.gid) || {}).name, (G(x.aid) || {}).name].join(' '));
+          return optKey([s.place, s.disc, s.kind, s.notes, fd(s.date), ...names].join(' '));
+        }) : '';
+        const hide = !!((trainYear && !String(s.date || '').startsWith(trainYear + '-')) || !terms.every((t) => key.includes(t)));
+        if (row.hidden !== hide) row.hidden = hide;
+        if (!row.hidden) { n++; rounds += sesRounds(s); }
+      });
+      group.hidden = !n;
+      $('.meta', group).textContent = n + ' · ' + n0(rounds) + ' Schuss';
+      count += n;
+    });
+    $('[data-no-matches]').hidden = count > 0;
+    $('[data-filter-clear]').hidden = !trainQuery && !trainYear && !UI.trainGun;
+  }
+  $('#view').addEventListener('input', (ev) => {
+    if (ev.target.matches('[data-training-filter]')) trainQuery = ev.target.value;
+    else if (ev.target.matches('[data-training-year]')) trainYear = ev.target.value;
+    else return;
+    filterTraining();
+  });
   function trainList() {
     const guns = live('gun').sort(byName);
     if (UI.trainGun && !G(UI.trainGun)) UI.trainGun = '';
     let ss = live('ses').sort(bySesDesc);
     let h = '';
-    if (guns.length > 1 && ss.length) {
+    if (ss.length) {
+      const years = [...new Set(ss.filter((s) => validDate(s.date)).map((s) => s.date.slice(0, 4)))];
+      if (!years.includes(trainYear)) trainYear = '';
+      h += '<div class="training-filters"><div class="search"><span>' + I.search + '</span><input type="search" data-training-filter value="' + esc(trainQuery) + '" placeholder="Termine suchen" aria-label="Termine durchsuchen" autocomplete="off"></div>' +
+        '<select data-training-year aria-label="Trainingsjahr">' + optsHTML([['', 'Alle Jahre'], ...years.map((y) => [y, y])], trainYear) + '</select></div>' +
+        '<button type="button" class="link" data-filter-clear data-act="clearTraining" hidden>Filter zurücksetzen</button>';
+    }
+    if ((guns.length > 1 || UI.trainGun) && ss.length) {
       h += '<div class="hscroll" style="margin-top:14px">' + [['', 'Alle Waffen']].concat(guns.map((g) => [g.id, g.name])).map((x) => '<button type="button" class="fchip" aria-pressed="' + (UI.trainGun === x[0]) + '" data-act="trainGun:' + esc(x[0]) + '">' + esc(x[1]) + '</button>').join('') + '</div>';
     }
     if (UI.trainGun) ss = ss.filter((s) => sesGuns(s).some((x) => x.gid === UI.trainGun));
+    if (!ss.length && UI.trainGun && h) return h + '<p data-no-matches role="status">Keine Termine mit dieser Waffe.</p>';
     if (!ss.length) {
       return h + '<div style="margin-top:16px">' + emptyHTML(I.timer, UI.trainGun ? 'Keine Termine mit dieser Waffe' : 'Noch keine Termine', 'Trag jeden Standbesuch ein. Schusszähler, Wartung und Munitionsbestand rechnen dann automatisch mit.', '<button type="button" class="btn" data-act="newSes">' + I.plus + ' Termin eintragen</button>') + '</div>';
     }
@@ -3116,9 +3302,9 @@
     });
     groups.forEach((g) => {
       const label = g.k === 'ohne' ? 'Ohne Datum' : MONL[+g.k.slice(5, 7) - 1] + ' ' + g.k.slice(0, 4);
-      h += sec(label, '<span class="meta">' + g.list.length + ' · ' + n0(sum(g.list, sesRounds)) + ' Schuss</span>') + '<div class="group">' + g.list.map((s) => sesRow(s, false)).join('') + '</div>';
+      h += '<div class="train-month">' + sec(label, '<span class="meta">' + g.list.length + ' · ' + n0(sum(g.list, sesRounds)) + ' Schuss</span>') + '<div class="group">' + g.list.map((s) => sesRow(s, false)).join('') + '</div></div>';
     });
-    return h;
+    return h + '<p data-no-matches hidden role="status">Keine passenden Termine gefunden.</p>';
   }
   function grpRow(g) {
     const st = grpStats(g);
@@ -3318,7 +3504,7 @@
       values: base,
       onDelete: isNew ? null : () => removeRec(s.id, 'Termin gelöscht'),
       deleteLabel: 'Termin löschen',
-      mount(root) {
+      mount(root, e) {
         const box = root.querySelector('[data-rows]');
         const renum = () => {
           const all = $$('[data-row]', box);
@@ -3349,6 +3535,7 @@
         stockHints();
         root.addEventListener('input', (ev) => { if (ev.target.closest('[data-rr]')) stockHints(); });
         root.addEventListener('click', (ev) => {
+          if (ev.target.closest('[data-addrow],[data-rmrow],[data-addr],[data-malm],[data-malp]')) e.dirty = true;
           if (ev.target.closest('[data-addrow]')) { box.insertAdjacentHTML('beforeend', rowHTML({ gid: '', aid: '', rounds: null, mid: '', mal: {} })); renum(); return; }
           const rm = ev.target.closest('[data-rmrow]');
           if (rm) { rm.closest('[data-row]').remove(); renum(); stockHints(); return; }
@@ -3397,11 +3584,18 @@
           if (!mid && gid) { const mo = magOpts(gid); if (mo.length === 2) mid = mo[1][0]; }
           if (gid || aid || rv) out.push({ gid, aid, rounds: rv || 0, mid, mal });
         });
-        if (bad) { const f = bad.querySelector('[data-rr]').closest('.fld'); f.classList.add('invalid'); f.scrollIntoView({ block: 'center', behavior: 'smooth' }); toast('Schuss muss eine ganze Zahl sein'); return false; }
+        if (bad) {
+          const field = $('[data-rr]', bad);
+          field.closest('.fld').classList.add('invalid');
+          field.setAttribute('aria-invalid', 'true');
+          field.focus();
+          toast('Gib eine ganze Schusszahl ab 0 ein.');
+          return false;
+        }
         const rec = Object.assign(isNew ? { t: 'ses', runs: [] } : clone(s), { date: v.date, kind: v.kind || 'Training', disc: v.disc, place: v.place, score: v.score, fee: v.fee || null, notes: v.notes, guns: out });
         if (isNew && preset && preset.plan) rec.plan = preset.plan;
         const before = isNew ? dueSet() : null;
-        save(rec).then(() => {
+        return save(rec).then(() => {
           if (!isNew) { toast('Termin aktualisiert'); return; }
           MEMO.clear();
           const now = dueList().filter((d) => !before.has(d.key));
@@ -3681,7 +3875,7 @@
         const cur = G(sid);
         if (!cur) return;
         const before = pbSnapshot();
-        save(Object.assign(clone(cur), { runs: runsOf(cur).concat([run]) })).then((rec) => pbAfterSave(rec, [run], before, 'Lauf gespeichert'));
+        return save(Object.assign(clone(cur), { runs: runsOf(cur).concat([run]) })).then((rec) => pbAfterSave(rec, [run], before, 'Lauf gespeichert'));
       }
     });
   }
@@ -3804,7 +3998,7 @@
       values: base,
       onDelete: isNew ? null : () => removeRec(g.id, 'Trefferbild gelöscht', photosOf(g.id)),
       deleteLabel: 'Trefferbild löschen',
-      mount(root) {
+      mount(root, entry) {
         const calc = root.querySelector('[data-gcalc]');
         const upd = () => {
           const dist = parseNum(root.querySelector('[data-k="dist"]').value), size = parseNum(root.querySelector('[data-k="size"]').value);
@@ -3812,7 +4006,10 @@
           calc.innerHTML = st ? '<div><span>Winkel</span><b>' + nfx(st.moa, 2) + ' MOA · ' + nfx(st.mrad, 2) + ' mrad</b></div><div><span>Auf 100 m entspricht das</span><b>' + nd(st.mrad * 100, 0) + ' mm</b></div>' : '<div><span>Winkel</span><b>Entfernung und Streukreis eingeben</b></div>';
         };
         const thumbs = root.querySelector('[data-thumbs]');
-        const draw = () => { thumbs.innerHTML = thumbsHTML(photos, 'grp'); };
+        const draw = () => {
+          thumbs.innerHTML = thumbsHTML(photos, 'grp');
+          entry.dirty = true;
+        };
         root.addEventListener('input', upd);
         root.addEventListener('change', upd);
         root.addEventListener('click', (ev) => {
@@ -3827,7 +4024,7 @@
         const rec = Object.assign(isNew ? { t: 'grp', id: nid() } : clone(g), { date: v.date, gid: v.gid, aid: v.aid, lid: v.lid, dist: v.dist, shots: v.shots, size: v.size, note: v.note });
         if (preset && preset.sid && isNew) rec.sid = preset.sid;
         const ph = savePhotos(rec.id, photos, 'Trefferbild');
-        save.apply(null, [rec].concat(ph)).then(() => { toast('Trefferbild gespeichert'); if (isNew && !(preset && preset.sid)) showGrp(rec.id); });
+        return save.apply(null, [rec].concat(ph)).then(() => { toast('Trefferbild gespeichert'); if (isNew && !(preset && preset.sid)) showGrp(rec.id); });
       }
     });
   }
@@ -5743,7 +5940,7 @@
           n.parts = parts;
           n.care = o.care;
         }
-        save(n).then(() => toast('Gespeichert'));
+        return save(n).then(() => toast('Gespeichert'));
       }
     });
   }
@@ -5840,7 +6037,7 @@
         const np = Object.assign(p ? clone(p) : { id: nid() }, { name: o.name, role: o.role || 'part', every: o.every || 0, days: o.days || 0, last: o.last || '', at: o.at == null ? gr : o.at });
         const list = partsOf(cur);
         const parts = p ? list.map((x) => (x.id === np.id ? np : x)) : list.concat([np]);
-        save(Object.assign(clone(cur), { parts })).then(() => toast('Gespeichert'));
+        return save(Object.assign(clone(cur), { parts })).then(() => toast('Gespeichert'));
       }
     });
   }
@@ -5938,7 +6135,7 @@
           return Object.assign(clone(p), { at, last: v.date });
         });
         const ng = Object.assign(clone(cur), { parts: np, log: glogOf(cur).concat([{ id: nid(), date: v.date, at, type, title, note: v.note, pids }]) });
-        save.apply(null, [ng].concat(changed)).then(() => toast(title, 'Rückgängig', () => save.apply(null, [backupG].concat(backups))));
+        return save.apply(null, [ng].concat(changed)).then(() => toast(title, 'Rückgängig', () => save.apply(null, [backupG].concat(backups))));
       }
     });
   }
@@ -5955,7 +6152,7 @@
   function catalogPick(title, list, cb) {
     openSheet({
       title, small: false,
-      render: () => '<div class="search"><span>' + I.search + '</span><input type="search" data-q placeholder="Hersteller oder Modell suchen" aria-label="Suchen" autocomplete="off"></div><p class="fgroup-f" data-cnt></p><div class="group" data-list></div>' + note('Batterietyp laut Herstellerangabe. Bitte am Gerät prüfen.'),
+      render: () => '<div class="search"><span>' + I.search + '</span><input type="search" data-q placeholder="Hersteller oder Modell suchen" aria-label="Suchen" autocomplete="off"></div><p class="fgroup-f" role="status" data-cnt></p><div class="group" data-list></div>' + note('Batterietyp laut Herstellerangabe. Bitte am Gerät prüfen.'),
       mount: (root, e) => {
         const box = root.querySelector('[data-list]'), cnt = root.querySelector('[data-cnt]'), q = root.querySelector('[data-q]');
         const draw = () => {
@@ -6028,7 +6225,7 @@
               recs.push(Object.assign(clone(g), { log: glogOf(g).concat([{ id: nid(), date: today(), at: gunRounds(g), type: 'mount', title: cat + ' montiert: ' + o.name }]) }));
             }
           }
-          save.apply(null, recs).then(() => { toast(cat === 'Magazin' ? 'Magazin-Set angelegt' : cat + ' angelegt'); if (cat === 'Optik' && G(o.gid)) toast('Optik angelegt – jetzt einschießen?', 'Eintragen', () => zeroForm(rec.id)); });
+          return save.apply(null, recs).then(() => { toast(cat === 'Magazin' ? 'Magazin-Set angelegt' : cat + ' angelegt'); if (cat === 'Optik' && G(o.gid)) toast('Optik angelegt – jetzt einschießen?', 'Eintragen', () => zeroForm(rec.id)); });
         } else {
           const cur = G(k.id);
           if (!cur) return;
@@ -6036,7 +6233,7 @@
           if (cat === 'Optik' || cat === 'Lampe') Object.assign(n, { bat: o.bat, batDate: o.batDate, batDays: o.batDays || 0 });
           if (cat === 'Optik') Object.assign(n, { torque: o.torque, torqueDate: o.torqueDate, optId: optIdFor(o.name, optId) });
           if (cat === 'Magazin') Object.assign(n, { qty: o.qty || 1, gid: o.gid || '', every: o.every || 0 });
-          save(n).then(() => toast('Gespeichert'));
+          return save(n).then(() => toast('Gespeichert'));
         }
       }
     });
@@ -6124,7 +6321,7 @@
           const gg = kitGun(cur);
           if (gg) recs.push(Object.assign(clone(gg), { log: glogOf(gg).concat([{ id: nid(), date: o.date, at: gunRoundsAt(gg, o.date), type: 'zero', title: cur.name + ' eingeschossen auf ' + nd(o.dist, 0) + ' m', note: o.note }]) }));
         }
-        save.apply(null, recs).then(() => toast('Gespeichert'));
+        return save.apply(null, recs).then(() => toast('Gespeichert'));
       }
     });
   }
@@ -6215,7 +6412,7 @@
           const r2 = mountRecs(kk, gid);
           r2.forEach((r) => { if (r.id === gid && ng) { ng.log = glogOf(ng).concat(glogOf(r).slice(glogOf(G(gid)).length)); } else recs.push(r); });
         }
-        save.apply(null, recs).then(() => toast('Ausstattung getauscht'));
+        return save.apply(null, recs).then(() => toast('Ausstattung getauscht'));
       }
     });
   }
@@ -6744,24 +6941,28 @@
     const st = { q: '', more: {} };
     openSheet({
       title: 'Suchen', small: false,
-      render: () => '<div class="search"><span>' + I.search + '</span><input type="search" data-q placeholder="Waffe, Munition, Ladung, Termin, Optik" aria-label="Alles durchsuchen" autocomplete="off" autocapitalize="off" spellcheck="false" enterkeyhint="search"></div><div data-res></div>',
+      render: () => '<div class="search"><span>' + I.search + '</span><input type="search" data-q placeholder="Schützenbuch durchsuchen" aria-label="Alles durchsuchen" autocomplete="off" autocapitalize="off" spellcheck="false" enterkeyhint="search"></div><div data-res></div>',
       mount: (root) => {
         const q = root.querySelector('[data-q]'), box = root.querySelector('[data-res]');
         const draw = () => {
           const toks = searchToks(st.q);
           if (!toks.length) {
-            box.innerHTML = '<div class="card c-sec" style="font-size:15px;margin-top:6px">Sucht in Waffen, Ausstattung, Munition, Komponenten, Ladungen, Terminen, Drills, Chrono und Trefferbildern, dazu im Optik- und im Waffen-Katalog. Auch Seriennummern und Datumsangaben wie „11.12.“ werden gefunden.</div>';
+            box.innerHTML = '<div class="card c-sec" style="font-size:15px;margin-top:6px">Suche nach einem Namen, einer Seriennummer, einer Notiz oder einem Datum. Auch die Bibliothek und die Kataloge werden durchsucht.</div>';
             return;
           }
           const gs = searchGroups(st.q);
           const n = sum(gs, (g) => g.items.length);
-          box.innerHTML = '<p class="fgroup-f" data-cnt>' + plural(n, 'Treffer', 'Treffer') + '</p>' + (gs.map((g) => {
+          box.innerHTML = '<p class="fgroup-f" role="status" data-cnt>' + plural(n, 'Treffer', 'Treffer') + '</p>' + (gs.map((g) => {
             const all = st.more[g.label], shown = all ? g.items : g.items.slice(0, SEARCH_MAX);
             return sec(g.label, '<span class="meta">' + g.items.length + '</span>') + '<div class="group">' + shown.map((x) => '<button type="button" class="row" data-act="' + esc(x.act) + '"><span class="ico acc">' + g.icon + '</span><div class="main"><div class="t">' + hlHTML(x.t, toks) + '</div><div class="s clamp2">' + hlHTML(subFocus(x.s, toks), toks) + '</div></div>' + I.chev + '</button>').join('') +
               (g.items.length > shown.length ? '<button type="button" class="row" data-more="' + esc(g.label) + '"><div class="main"><div class="t c-acc">Alle ' + g.items.length + ' anzeigen</div></div></button>' : '') + '</div>';
           }).join('') || '<div class="card c-sec" style="font-size:15px">Nichts gefunden.</div>');
         };
-        q.addEventListener('input', () => { st.q = q.value; st.more = {}; draw(); });
+        let timer;
+        q.addEventListener('input', () => {
+          st.q = q.value; st.more = {}; clearTimeout(timer);
+          timer = setTimeout(() => { if (root.isConnected) { root.scrollTop = 0; draw(); } }, 110);
+        });
         q.addEventListener('keydown', (ev) => { if (ev.key === 'Enter') q.blur(); });
         root.addEventListener('click', (ev) => { const m = ev.target.closest('[data-more]'); if (m) { st.more[m.dataset.more] = true; draw(); } });
         draw();
@@ -6802,12 +7003,12 @@
         if (isNew) {
           const buys = o.qty ? [{ id: nid(), date: today(), qty: o.qty, price: o.price || 0, init: 1 }] : [];
           const wl = (o.kind || 'Fabrik') === 'Wiederladung';
-          save({ t: 'ammo', name: o.name, cal: o.cal, kind: o.kind || 'Fabrik', min: o.min || 0, buys }).then((r) => {
+          return save({ t: 'ammo', name: o.name, cal: o.cal, kind: o.kind || 'Fabrik', min: o.min || 0, buys }).then((r) => {
             toast('Munition angelegt');
             /* Selbst geladen ohne Altbestand: direkt die erste Charge aus den Komponenten laden. */
             if (wl && !o.qty) setTimeout(() => batchForm(null, { aid: r.id }), 350);
           });
-        } else save(Object.assign(clone(a), { name: o.name, cal: o.cal, kind: o.kind || 'Fabrik', min: o.min || 0 })).then(() => toast('Gespeichert'));
+        } else return save(Object.assign(clone(a), { name: o.name, cal: o.cal, kind: o.kind || 'Fabrik', min: o.min || 0 })).then(() => toast('Gespeichert'));
       }
     });
   }
@@ -6852,7 +7053,7 @@
         if (!(v.qty > 0)) { toast('Die Menge muss größer als 0 sein'); return false; }
         const cur = G(id);
         if (!cur) return;
-        save(Object.assign(clone(cur), { buys: buysOf(cur).concat([Object.assign({ id: nid(), date: v.date, qty: v.qty, price: v.price || 0 }, v.shop ? { shop: String(v.shop).trim() } : {})]) })).then(() => toast('+' + fq(v.qty, unit) + ' ' + unit + ' eingebucht'));
+        return save(Object.assign(clone(cur), { buys: buysOf(cur).concat([Object.assign({ id: nid(), date: v.date, qty: v.qty, price: v.price || 0 }, v.shop ? { shop: String(v.shop).trim() } : {})]) })).then(() => toast('+' + fq(v.qty, unit) + ' ' + unit + ' eingebucht'));
       }
     });
   }
@@ -6873,7 +7074,7 @@
         const stock = isComp ? compStock(now) : ammoStock(now);
         const diff = round(v.real - stock, 3);
         if (!diff) { toast('Der Bestand stimmt bereits'); return; }
-        save(Object.assign(clone(now), { buys: buysOf(now).concat([{ id: nid(), date: today(), qty: diff, price: 0, corr: true }]) })).then(() => toast('Bestand auf ' + fq(v.real, unit) + ' ' + unit + ' korrigiert'));
+        return save(Object.assign(clone(now), { buys: buysOf(now).concat([{ id: nid(), date: today(), qty: diff, price: 0, corr: true }]) })).then(() => toast('Bestand auf ' + fq(v.real, unit) + ' ' + unit + ' korrigiert'));
       }
     });
   }
@@ -7000,8 +7201,8 @@
         if (isNew) {
           const qty = o.cat === 'Pulver' ? o.qty : o.qty == null ? null : Math.round(o.qty);
           const buys = qty ? [{ id: nid(), date: today(), qty, price: o.price || 0, init: 1 }] : [];
-          save({ t: 'comp', cat: o.cat || 'Pulver', name: o.name, notes: o.notes, min: o.min || 0, buys, use: [] }).then(() => toast('Komponente angelegt'));
-        } else save(Object.assign(clone(c), { cat: o.cat || c.cat, name: o.name, notes: o.notes, min: o.min || 0 })).then(() => toast('Gespeichert'));
+          return save({ t: 'comp', cat: o.cat || 'Pulver', name: o.name, notes: o.notes, min: o.min || 0, buys, use: [] }).then(() => toast('Komponente angelegt'));
+        } else return save(Object.assign(clone(c), { cat: o.cat || c.cat, name: o.name, notes: o.notes, min: o.min || 0 })).then(() => toast('Gespeichert'));
       }
     });
   }
@@ -7372,7 +7573,7 @@
       deleteLabel: 'Charge löschen',
       onSave(o) {
         const f = { name: o.name, cal: o.cal, count: o.count || 0, loads: o.loads || 0, max: o.max || 0, notes: o.notes };
-        save(Object.assign(isNew ? { t: 'brass' } : clone(b), f)).then(() => toast('Gespeichert'));
+        return save(Object.assign(isNew ? { t: 'brass' } : clone(b), f)).then(() => toast('Gespeichert'));
       }
     });
   }
@@ -7407,7 +7608,7 @@
         if (!vals.length || vals.some((x) => typeof x !== 'number' || Number.isNaN(x) || x <= 0)) { toast('Bitte nur positive Zahlen eingeben, z. B. 352 355,5 349'); return false; }
         const rec = Object.assign(isNew ? { t: 'chr' } : clone(c), { date: o.date, gid: o.gid, aid: o.aid, lid: o.lid, gr: o.gr, unit: o.unit || 'ms', temp: o.temp, v: vals });
         if (!rec.gr && G(o.lid) && G(o.lid).gr) rec.gr = G(o.lid).gr;
-        save(rec).then((r) => { toast('Messung gespeichert'); if (isNew) showChr(r.id); });
+        return save(rec).then((r) => { toast('Messung gespeichert'); if (isNew) showChr(r.id); });
       }
     });
   }
@@ -8493,11 +8694,14 @@
   }
   /* Datei teilen (iPhone/iPad) oder herunterladen (Mac). */
   function shareFile(blob, name, type) {
-    holdLock();
     let file = null;
     try { file = new File([blob], name, { type }); } catch (e) { file = null; }
     if (IS_TOUCH && file && navigator.canShare && navigator.canShare({ files: [file] })) {
-      return navigator.share({ files: [file] }).then(() => true).catch((e) => { if (e && e.name === 'AbortError') return false; downloadBlob(blob, name); return true; });
+      holdLock();
+      return navigator.share({ files: [file] }).then(() => true).catch((e) => {
+        if (e && e.name === 'AbortError') return false;
+        downloadBlob(blob, name); return true;
+      }).finally(() => { if (document.visibilityState === 'visible') Vault.hold = 0; });
     }
     downloadBlob(blob, name);
     return Promise.resolve(true);
@@ -8588,7 +8792,7 @@
       values: e ? clone(e) : { date: today(), cat: 'verein' },
       onDelete: isNew ? null : () => removeRec(e.id, 'Ausgabe gelöscht'),
       onSave(v) {
-        save(Object.assign(isNew ? { t: 'exp' } : clone(e), { cat: v.cat, title: String(v.title || '').trim(), date: v.date, amt: v.amt, note: v.note || '' })).then(() => { if (validDate(v.date)) EXP_ST.y = +v.date.slice(0, 4); refresh(); toast('Ausgabe gespeichert'); });
+        return save(Object.assign(isNew ? { t: 'exp' } : clone(e), { cat: v.cat, title: String(v.title || '').trim(), date: v.date, amt: v.amt, note: v.note || '' })).then(() => { if (validDate(v.date)) EXP_ST.y = +v.date.slice(0, 4); refresh(); toast('Ausgabe gespeichert'); });
       }
     });
   }
@@ -8609,15 +8813,15 @@
         const ch = changesSinceExport();
         const lvl = !META.lastExport ? 'bad' : ch ? 'warn' : 'ok';
         const withPhotos = META.syncPhotos !== false;
-        let h = sec('Sync über ' + CLOUD);
+        let h = sec('Darstellung') + themePicker() + sec('Sicherung & Sync');
         h += '<div class="group"><div class="row"><span class="ico ' + lvl + '">' + I.up + '</span><div class="main"><div class="t">' + (META.lastExport ? 'Gesichert ' + relTime(META.lastExport) : 'Noch nie gesichert') + '</div><div class="s wrap-t">' + (ch ? plural(ch, 'Änderung', 'Änderungen') + ' seit der letzten Sicherung' : META.lastExport ? 'Alles gesichert' : 'Sichere jetzt, damit nichts verloren geht') + '</div></div></div>' +
           (META.lastImport ? '<div class="row"><span class="ico">' + I.down + '</span><div class="main"><div class="t">Geladen ' + relTime(META.lastImport) + '</div><div class="s wrap-t">' + esc(META.lastImportInfo || '') + '</div></div></div>' : '') +
           '<button type="button" class="row" data-act="togglePhotos"><span class="ico">' + I.image + '</span><div class="main"><div class="t">Fotos mitsichern</div><div class="s">' + (withPhotos ? 'An – Sync-Datei enthält alle Fotos' : 'Aus – Fotos bleiben auf diesem Gerät') + '</div></div><span class="switch"><input type="checkbox" tabindex="-1" aria-hidden="true" disabled' + (withPhotos ? ' checked' : '') + '><i></i></span></button></div>';
-        h += '<div class="btns one"><button type="button" class="btn" data-act="exportData">' + I.up + ' In ' + CLOUD + ' sichern</button><button type="button" class="btn tint" data-act="importFile">' + I.down + ' Aus ' + CLOUD + ' laden</button></div>';
-        h += '<div class="card" style="margin-top:12px;font-size:15px"><b>So bleiben ' + DEVICES + ' gleich</b><ol style="margin:8px 0 0;padding-left:20px;color:var(--sec)">' +
-          '<li style="margin-bottom:6px">Bevor du auf einem Gerät weitermachst: <b style="color:var(--ink)">Laden</b> und die Datei „' + SYNC_NAME + '“ aus ' + CLOUD + ' wählen.</li>' +
-          (IS_ANDROID ? '<li>Danach: <b style="color:var(--ink)">Sichern</b> → „Drive“ wählen. Google Drive legt dabei eine neue Kopie an: beim nächsten Laden die neueste nehmen, alte Kopien kannst du löschen.</li>' : IS_TOUCH ? '<li>Danach: <b style="color:var(--ink)">Sichern</b> → „In Dateien sichern“ → iCloud Drive → dieselbe Datei ersetzen.</li>' : '<li>Danach: <b style="color:var(--ink)">Sichern</b>. Am Mac landet die Datei im Download-Ordner. Zieh sie nach iCloud Drive und ersetze die alte.</li>') +
-          '</ol><p style="margin:10px 0 0;color:var(--sec)">Laden führt zusammen: Neueres gewinnt, Löschungen werden mit übertragen. Wurde derselbe Eintrag auf beiden Geräten geändert, vereint die App Listen wie Käufe, Wartung und Läufe und sagt dir, was sie zusammengeführt hat.</p><p style="margin:10px 0 0;color:var(--sec)">Die Datei ist verschlüsselt. Auf einem neuen Gerät beim ersten Start „Mit Sync-Datei einrichten“ wählen und dasselbe Passwort eingeben.</p></div>';
+        h += '<div class="btns one"><button type="button" class="btn" data-act="exportData">' + I.up + ' Sync-Datei sichern</button><button type="button" class="btn tint" data-act="importFile">' + I.down + ' Sync-Datei laden</button></div>';
+        h += '<details class="sync-help card"><summary>So hältst du deine Geräte aktuell</summary>' +
+          '<p>Lade vor dem Bearbeiten die neueste Datei „' + SYNC_NAME + '“ aus ' + CLOUD + '. Die App führt Änderungen zusammen und übernimmt auch Löschungen.</p>' +
+          '<p>Sichere danach eine neue Sync-Datei. ' + (IS_ANDROID ? 'Wähle beim Teilen Google Drive und nutze künftig die neueste Kopie.' : IS_IOS ? 'Wähle beim Teilen „In Dateien sichern“ und dann deinen Ordner in iCloud Drive.' : 'Verschiebe die heruntergeladene Datei in deinen gemeinsamen Ordner.') + '</p>' +
+          '<p>Wähle auf einem neuen Gerät „Mit Sync-Datei einrichten“ und gib das Passwort der Datei ein.</p></details>';
         h += sec('Übersicht & Berichte') + '<div class="group">' +
           '<button type="button" class="row" data-act="expenses"><span class="ico acc">' + I.euro + '</span><div class="main"><div class="t">Ausgaben</div><div class="s">Gesamt und je Jahr, nach Bereichen</div></div>' + I.chev + '</button>' +
           '<button type="button" class="row" data-act="analytics"><span class="ico acc">' + I.chart + '</span><div class="main"><div class="t">Auswertung</div><div class="s">Verlauf, Kosten, Prognosen, Vorrat</div></div>' + I.chev + '</button>' +
@@ -8657,14 +8861,27 @@
       if (!withPhotos) continue;
       if (r.del || r.data || !r.big) { records.push(r); continue; }
       const o = Object.assign({}, r);
-      try { o.data = await photoData(r); } catch (e) { console.error('Foto für Sync nicht lesbar', r.id, e); o.data = r.thumb || ''; }
+      o.data = await photoData(r, true);
       delete o.big; delete o.sz;
       records.push(o);
     }
     return { app: 'schuetzenbuch', v: 3, exported, device: META.dev, records };
   }
   async function markExported(ts) { META.lastExport = ts; await saveMeta(); refresh(); }
+  let exporting = false;
   async function exportData() {
+    if (exporting) return;
+    exporting = true;
+    const buttons = $$('[data-act="exportData"]');
+    buttons.forEach((b) => { b.disabled = true; b.setAttribute('aria-busy', 'true'); });
+    try { await prepareExport(); }
+    catch (e) { info('Sicherung fehlgeschlagen', e.message || 'Bitte versuche es erneut.'); }
+    finally {
+      exporting = false;
+      buttons.forEach((b) => { b.disabled = false; b.removeAttribute('aria-busy'); });
+    }
+  }
+  async function prepareExport() {
     const t0 = Date.now();
     const payload = await syncPayload();
     /* Die Sync-Datei ist immer verschlüsselt; lesbar nur mit dem Passwort. */
@@ -8672,13 +8889,14 @@
     /* Chrome auf Android teilt keine JSON-Dateien, als Text geteilt erscheint Google Drive in der Auswahl. Der Inhalt bleibt dieselbe JSON-Datei. */
     const type = IS_ANDROID ? 'text/plain' : 'application/json';
     const blob = new Blob([json], { type });
-    const go = () => shareFile(blob, SYNC_NAME, type).then((ok) => {
-      if (!ok) { toast('Sicherung abgebrochen'); return; }
-      markExported(payload.exported).then(() => toast(IS_TOUCH ? 'Gesichert' : 'Im Download-Ordner – bitte nach ' + CLOUD + ' ziehen'));
-    });
-    /* Dauerte das Vorbereiten (viele Fotos), braucht Teilen einen frischen Tipp, sonst blockt der Browser. */
-    if (IS_TOUCH && Date.now() - t0 > 900) confirmDlg({ title: 'Sicherung bereit', msg: 'Die verschlüsselte Sync-Datei ist fertig (' + nd(blob.size / 1048576, 1) + ' MB).', ok: 'Sichern', cancel: 'Abbrechen', onOk: go }).then((ok) => { if (!ok) toast('Sicherung abgebrochen'); });
-    else go();
+    if (IS_TOUCH && Date.now() - t0 > 900) {
+      const confirmed = await confirmDlg({ title: 'Sicherung bereit', msg: 'Die verschlüsselte Sync-Datei ist fertig (' + nd(blob.size / 1048576, 1) + ' MB).', ok: 'Sichern', cancel: 'Abbrechen' });
+      if (!confirmed) { toast('Sicherung abgebrochen'); return; }
+    }
+    const ok = await shareFile(blob, SYNC_NAME, type);
+    if (!ok) { toast('Sicherung abgebrochen'); return; }
+    await markExported(payload.exported);
+    toast(IS_TOUCH ? 'Sync-Datei übergeben' : 'Download der Sync-Datei gestartet');
   }
   const ID_RE = /^[A-Za-z0-9_-]{1,64}$/;
   /* Vergleich ohne Zeitstempel, Schlüssel sortiert. */
@@ -8743,6 +8961,7 @@
     const r = mergePayload(await openSyncText(text));
     const prev = r.changes.map((x) => M.get(x.id));
     r.changes.forEach((x) => M.set(x.id, x));
+    MEMO.clear();
     if (r.changes.length) await persist(r.changes, prev);
     let localNewer = 0;
     M.forEach((x) => { if (x.t === 'photo' && !r.photosIncluded) return; if (!r.fileU.has(x.id) || (+x.u || 0) > r.fileU.get(x.id)) localNewer++; });
@@ -8758,7 +8977,7 @@
     refresh();
     if (opts && opts.quiet) return;
     if (localNewer > 0 && r.v >= 2) {
-      confirmDlg({ title: 'Geladen', msg: msg + '.\n\nAuf diesem Gerät ' + (localNewer === 1 ? 'gibt es 1 neueren Eintrag, der' : 'gibt es ' + localNewer + ' neuere Einträge, die') + ' in der Datei fehlt' + (localNewer === 1 ? '' : 'en') + '. Jetzt zurück in iCloud Drive sichern?', ok: 'Jetzt sichern', cancel: 'Später', onOk: exportData });
+      confirmDlg({ title: 'Geladen', msg: msg + '.\n\nAuf diesem Gerät ' + (localNewer === 1 ? 'gibt es 1 neueren Eintrag, der' : 'gibt es ' + localNewer + ' neuere Einträge, die') + ' in der Datei fehlt' + (localNewer === 1 ? '' : 'en') + '. Jetzt eine neue Sync-Datei sichern?', ok: 'Jetzt sichern', cancel: 'Später', onOk: exportData });
     } else info('Geladen', msg + '.');
   }
   function importFile() {
@@ -8792,7 +9011,7 @@
       onSave(v) {
         const list = [];
         v.d.split('\n').map((x) => x.trim()).filter(Boolean).forEach((x) => { if (list.indexOf(x) < 0) list.push(x); });
-        save(Object.assign(clone(cfg()), { id: 'cfg', t: 'cfg', disc: list })).then(() => toast('Disziplinen gespeichert'));
+        return save(Object.assign(clone(cfg()), { id: 'cfg', t: 'cfg', disc: list })).then(() => toast('Disziplinen gespeichert'));
       }
     });
   }
@@ -8801,7 +9020,10 @@
     if (val == null) return;
     if (val.toUpperCase() !== 'LÖSCHEN') { toast('Nicht gelöscht – Eingabe stimmte nicht'); return; }
     await Store.clearAll();
+    pendingClear();
     M.clear();
+    MEMO.clear();
+    trainQuery = trainYear = '';
     META.lastExport = 0; META.lastImport = 0; META.lastImportInfo = '';
     await saveMeta();
     closeAllSheets();
@@ -8837,24 +9059,39 @@
     w.className = 'onb';
     const draw = () => {
       const s = ONB[i];
-      w.innerHTML = '<button type="button" class="onb-skip" data-o="skip">Überspringen</button><div class="onb-body"><div class="onb-ico">' + I[s.icon] + '</div><h2>' + esc(s.t) + '</h2>' + s.d.map((p) => '<p>' + esc(p) + '</p>').join('') + '</div><div class="onb-dots">' + ONB.map((_, k) => '<i class="' + (k === i ? 'on' : '') + '"></i>').join('') + '</div>' + (s.ask ? '<button type="button" class="btn onb-next" data-o="next">Ja, ich lade selbst</button><button type="button" class="btn tint onb-alt" data-o="rl0">Nein, ausblenden</button>' : '<button type="button" class="btn onb-next" data-o="next">' + (i === ONB.length - 1 ? 'Los geht’s' : 'Weiter') + '</button>');
+      w.innerHTML = '<div class="onb-card"><div class="onb-tools">' +
+        (i ? '<button type="button" data-o="back">Zurück</button>' : '<span></span>') +
+        '<button type="button" data-o="skip">Überspringen</button></div>' +
+        '<div class="onb-body"><div class="onb-ico">' + I[s.icon] + '</div><h2 tabindex="-1">' + esc(s.t) + '</h2>' + s.d.map((p) => '<p>' + esc(p) + '</p>').join('') + '</div>' +
+        '<div class="onb-dots" aria-label="Schritt ' + (i + 1) + ' von ' + ONB.length + '">' + ONB.map((_, k) => '<i class="' + (k === i ? 'on' : '') + '"></i>').join('') + '</div>' +
+        (s.ask ? '<button type="button" class="btn onb-next" data-o="next">Ja, ich lade selbst</button><button type="button" class="btn tint onb-alt" data-o="rl0">Nein, ausblenden</button>' :
+        '<button type="button" class="btn onb-next" data-o="next">' + (i === ONB.length - 1 ? 'Los geht’s' : 'Weiter') + '</button>') + '</div>';
+      $('h2', w).focus({ preventScroll: true });
     };
-    const done = () => { META.onboarded = true; saveMeta(); w.classList.remove('on'); setTimeout(() => w.remove(), 260); };
+    const done = () => { META.onboarded = true; saveMeta(); popLayer(w); w.classList.remove('on'); setTimeout(() => w.remove(), 260); };
     w.addEventListener('click', (ev) => {
       const b = ev.target.closest('[data-o]');
       if (!b) return;
+      if (b.dataset.o === 'back' && i > 0) { i--; draw(); return; }
       if (b.dataset.o === 'skip' || i === ONB.length - 1) { done(); return; }
       if (ONB[i].ask) { const on = b.dataset.o !== 'rl0'; if (on !== RL()) setReload(on).then(() => refresh()); }
       i++; draw();
     });
-    draw();
+    w.setAttribute('role', 'dialog');
+    w.setAttribute('aria-label', 'Einführung');
     document.body.appendChild(w);
+    pushLayer(w);
+    draw();
     requestAnimationFrame(() => w.classList.add('on'));
   }
 
   /* ================= Neu in dieser Version =================
      Nach einem Update erscheint einmal eine kurze Übersicht. Neueste Version zuerst. */
   const CHANGES = [
+    { v: '3.30.0', items: [
+      { ic: 'sparkle', t: 'Glasoptik und neues App-Symbol', w: 'Einstellungen → Darstellung', d: 'Wähle hell, dunkel oder die Darstellung deines Geräts. Auf breiten Bildschirmen zeigt die Übersicht mehr auf einen Blick.', go: 'settings' },
+      { ic: 'search', t: 'Schneller zum Eintrag', w: 'Übersicht und Training', d: 'Durchsuche dein Schützenbuch mit Strg oder ⌘ und K. In der Terminliste kannst du nach Jahr filtern und direkt nach Ort oder Notiz suchen.' }
+    ] },
     { v: '3.29.0', items: [
       { ic: 'minus', t: 'Verbrauch ohne Termin', w: 'Lager → Munition → Sorte', d: 'Weißt du nicht mehr, in welchem Training du was geschossen hast? Trag die Menge direkt aus. Sie zählt für den Bestand und die Schusszahl der Waffe (Wartung), aber nicht als Schießtag im Bedürfnis-Nachweis.', ex: 'Beispiel: 422 Patronen GECO mit der CZ ausbuchen, Notiz „Trainings Herbst“.' }
     ] },
@@ -8913,6 +9150,11 @@
     settings, history: historySheet, analytics, gallery, insurance: () => { insurancePdf().catch((e) => { console.error(e); info('PDF nicht möglich', e && e.message ? e.message : String(e)); }); },
     onboarding,
     newSes: () => sesForm(),
+    clearTraining: () => { trainYear = trainQuery = UI.trainGun = ''; saveUI(); renderView(); },
+    allSessions: () => {
+      UI.trainSeg = 'list'; trainYear = trainQuery = UI.trainGun = '';
+      saveUI(); location.hash = '#training';
+    },
     goLib: () => { closeAllSheets(); UI.trainSeg = 'lib'; UI.libSeg = 'plans'; saveUI(); if (location.hash === '#training') renderView(); else location.hash = '#training'; },
     goTgt: () => { closeAllSheets(); UI.trainSeg = 'groups'; saveUI(); if (location.hash === '#training') renderView(); else location.hash = '#training'; },
     news: () => newsSheet(CHANGES.slice(0, 3)),
@@ -8979,7 +9221,19 @@
     newBrass: () => brassForm(),
     editBrass: (id) => { const b = G(id); if (b) brassForm(b); },
     seg: (key, val) => { if (['trainSeg', 'lagerSeg', 'ladenSeg', 'waffenSeg'].indexOf(key) < 0) return; UI[key] = val; saveUI(); MEMO.clear(); renderView(); },
-    chart: (i) => { UI.chartSel = +i; saveUI(); renderView(); },
+    allGuns: () => { UI.waffenSeg = 'guns'; saveUI(); location.hash = '#waffen'; },
+    chart: (i) => {
+      const buttons = $$('.summary-chart .chart button');
+      const active = buttons[+i];
+      if (!active) return;
+      UI.chartSel = +i;
+      saveUI();
+      buttons.forEach((b) => b.setAttribute('aria-pressed', String(b === active)));
+      const readout = $('.summary-chart .chart-read');
+      $('b', readout).textContent = n0(active.dataset.rounds);
+      $('em', readout).textContent = 'Schuss · ' + plural(+active.dataset.count, 'Termin', 'Termine');
+      $('small', readout).textContent = active.dataset.month;
+    },
     trainGun: (id) => { UI.trainGun = id || ''; saveUI(); renderView(); },
     nwYear: (y) => { UI.nwYear = +y; saveUI(); renderView(); },
     anaRange: (r) => { UI.anaRange = r; saveUI(); refreshSheets(); },
@@ -9007,28 +9261,60 @@
     const el = ev.target.closest('[data-act]');
     if (!el) return;
     const parts = el.dataset.act.split(':');
-    const fn = A[parts[0]];
-    if (!fn) return;
+    const fn = Object.prototype.hasOwnProperty.call(A, parts[0]) && A[parts[0]];
+    if (!fn || !window.__SB.ready) return;
     ev.preventDefault();
     ev.stopPropagation();
     fn.apply(null, parts.slice(1));
   });
   document.addEventListener('keydown', (ev) => {
+    if (ev.isComposing || ev.defaultPrevented) return;
+    if (ev.target.matches && ev.target.matches('.seg [role="tab"],.seg [role="radio"]') &&
+        ['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(ev.key)) {
+      ev.preventDefault();
+      const options = $$('button:not(:disabled)', ev.target.closest('.seg'));
+      const next = ev.key === 'Home' ? 0 : ev.key === 'End' ? options.length - 1 :
+        (options.indexOf(ev.target) + (ev.key === 'ArrowLeft' ? -1 : 1) + options.length) % options.length;
+      const target = options[next];
+      target.click();
+      const current = target.isConnected ? target : $('.band [aria-selected="true"]');
+      if (current) current.focus({ preventScroll: true });
+      return;
+    }
+    if ((ev.ctrlKey || ev.metaKey) && !ev.altKey && ev.key.toLowerCase() === 'k' && window.__SB.ready && !layers.length) {
+      ev.preventDefault(); searchSheet(); return;
+    }
+    if (ev.key === 'Tab' && layers.length) {
+      const active = layers[layers.length - 1].el;
+      const focusable = $$('button, input, select, textarea, a[href], summary, [tabindex]', active)
+        .filter((el) => !el.disabled && el.tabIndex >= 0 && el.getClientRects().length);
+      const idx = focusable.indexOf(document.activeElement);
+      if (focusable.length && (idx === -1 || (ev.shiftKey ? idx === 0 : idx === focusable.length - 1))) {
+        ev.preventDefault(); focusable[ev.shiftKey ? focusable.length - 1 : 0].focus();
+      }
+      return;
+    }
     if (ev.key !== 'Escape') return;
     if (ALERT) { ALERT(); return; }
+    const passkeyCancel = $('.alert-wrap:not([inert]) [data-x]');
+    if (passkeyCancel) { passkeyCancel.click(); return; }
     const v = document.querySelector('.viewer.on');
     if (v) { v.querySelector('[data-v="close"]').click(); return; }
+    if ($('.onb:not([inert])')) { $('.onb [data-o="skip"]').click(); return; }
     const top = SHEETS[SHEETS.length - 1];
-    if (top) closeSheet(top);
+    if (top) { ev.preventDefault(); $('[data-sheet="left"]', top.wrap).click(); }
   });
   $('#tabbar').addEventListener('click', (ev) => {
     const a = ev.target.closest('a[data-tab]');
-    if (a && a.dataset.tab === curTab()) { ev.preventDefault(); window.scrollTo({ top: 0, behavior: 'smooth' }); }
+    if (a && a.dataset.tab === curTab()) {
+      ev.preventDefault();
+      window.scrollTo({ top: 0, behavior: matchMedia('(prefers-reduced-motion: reduce)').matches ? 'instant' : 'smooth' });
+    }
   });
   /* Android/Chrome: Installationsangebot abfangen und als Knopf im Hinweis anbieten. */
-  window.addEventListener('beforeinstallprompt', (e) => { e.preventDefault(); window.__bip = e; if (!UI.hideInstall) renderView(); });
-  window.addEventListener('appinstalled', () => { window.__bip = null; UI.hideInstall = true; saveUI(); renderView(); });
-  window.addEventListener('hashchange', () => { closeAllSheets(); MEMO.clear(); renderView(); window.scrollTo(0, 0); });
+  window.addEventListener('beforeinstallprompt', (e) => { e.preventDefault(); window.__bip = e; if (window.__SB.ready && !UI.hideInstall) renderView(); });
+  window.addEventListener('appinstalled', () => { window.__bip = null; UI.hideInstall = true; saveUI(); if (window.__SB.ready) renderView(); });
+  window.addEventListener('hashchange', () => { if (!window.__SB.ready) return; closeAllSheets(); MEMO.clear(); renderView(); window.scrollTo(0, 0); });
 
   function registerSW() {
     if (!('serviceWorker' in navigator) || !/^https?:$/.test(location.protocol)) return;
@@ -9040,14 +9326,16 @@
   /* Gerätespeicher beim Start nicht erreichbar (iOS-Fehler „Connection to Indexed Database server lost“). */
   function storageErrorScreen(e) {
     const w = lockScreenEl('<div class="lock-ico">' + I.warn + '</div><h2>Speicher nicht erreichbar</h2>' +
-      '<p>iOS gibt der App gerade keinen Zugriff auf ihren Speicher. <b>Deine Daten sind nicht weg.</b></p>' +
-      '<p>Schließe die App ganz (im App-Umschalter nach oben wischen) und öffne sie neu. Hilft das nicht, starte das Gerät neu.</p>' +
+      '<p>Die App konnte deine lokalen Daten nicht vollständig öffnen.</p>' +
+      '<p>Schließe sie ganz und öffne sie erneut. Lösche keine Browserdaten. Prüfe bei Bedarf deine letzte Sync-Datei auf einem anderen Gerät.</p>' +
       '<button type="button" class="btn" data-retry>Erneut versuchen</button>' +
       '<p class="lock-hint" style="margin-top:14px">' + esc((e && e.cause && (e.cause.name + ': ' + e.cause.message)) || (e && e.message) || '') + '</p>');
     w.querySelector('[data-retry]').addEventListener('click', () => location.reload());
   }
   window.addEventListener('unhandledrejection', (ev) => { if (ev.reason && ev.reason.sbShown) ev.preventDefault(); });
   async function boot() {
+    syncLayers();
+    registerSW();
     if (!location.hash) history.replaceState(null, '', '#start');
     if (!(window.crypto && crypto.subtle && window.isSecureContext !== false)) {
       $('#view').innerHTML = '<div class="wrap"><p style="padding:24px 4px;font-size:17px">Dieser Browser kann hier nicht verschlüsseln. Bitte die App über https in Safari oder Chrome öffnen.</p></div>';
@@ -9061,6 +9349,10 @@
       rows = (await Store.allRecords()).filter((r) => r && r.id);
       vinfo = await Store.loadVault();
     } catch (e) { console.error(e); storageErrorScreen(e); return; }
+    if (!vinfo && rows.some(isEncRow)) {
+      storageErrorScreen(new Error('Die gespeicherten Schlüsseldaten konnten nicht geladen werden.'));
+      return;
+    }
     /* Automatische Tests setzen ihr Passwort vorab; sonst fragt die App. */
     const testPw = window.__SB_TEST_PW;
     let usedPw = null;
@@ -9072,6 +9364,10 @@
     else usedPw = (await unlockScreen(vinfo)).pw || null;
     const plain = [];
     const dec = await Promise.all(rows.map((row) => (isEncRow(row) ? decRec(row).catch((e) => { console.error('Eintrag nicht lesbar', row.id, e); return null; }) : Promise.resolve(row))));
+    if (dec.some((r) => !r || !r.id)) {
+      storageErrorScreen(new Error('Einträge konnten nicht gelesen werden. Die Daten bleiben unverändert.'));
+      return;
+    }
     dec.forEach((r, i) => { if (r && r.id) { M.set(r.id, r); if (!isEncRow(rows[i])) plain.push(r); } });
     /* Einträge aus älteren Versionen liegen im Klartext: jetzt verschlüsselt neu schreiben. */
     if (plain.length) {
@@ -9097,12 +9393,12 @@
     initAutoLock();
     renderView();
     window.__SB.ready = true;
+    syncLayers();
     if (!META.onboarded && !live('gun').length && !live('ses').length) onboarding();
     newsCheck();
     pkOffer(usedPw);
     usedPw = null;
     if (navigator.storage && navigator.storage.persist) navigator.storage.persist().catch(() => {});
-    registerSW();
   }
 
   // Für automatische Tests

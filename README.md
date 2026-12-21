@@ -1,6 +1,16 @@
 # Schützenbuch
 
-Schießbuch für Sportschützen als Web-App für iPhone, iPad und Mac.
+Schießbuch für Sportschützen als lokal speichernde Web-App für Smartphone, Tablet und Desktop.
+
+## Neu in 3.30.0
+
+- **Oberfläche** – Glasoptik in Graphit, Silber und Orange. Unter Einstellungen → Darstellung stehen Dunkel, Hell und System zur Wahl. Beim ersten Start ist Dunkel aktiv.
+- **Übersicht** – Jahreswerte und interaktiver Monatsverlauf auf einer Karte. Auf breiten Bildschirmen sitzt die Navigation in der Kopfzeile. Auf dem Handy bleibt sie unten.
+- **Termine** – Suche nach Ort, Notiz, Datum und Bezeichnung. Jahr und Waffe lassen sich mit der Suche kombinieren. Die Monatssummen folgen der Auswahl. „Alle Termine“ öffnet die vollständige Liste.
+- **Bedienung** – Strg+K oder ⌘K öffnet die Suche. Pfeiltasten wechseln den ausgewählten Reiter. Eingabefehler erscheinen am Feld. Viele Formulare fragen vor dem Verwerfen nach.
+- **Daten** – Passwortwechsel berücksichtigen auch Leerzeichen am Rand. Bei einem fehlenden Fotooriginal bricht die Sicherung mit einem Hinweis ab. Die Datenformate aus 3.29.0 bleiben erhalten.
+
+## Funktionen und ältere Versionen
 
 - **Waffen** mit Assistent (Katalog oder manuell, Plattform, Angaben, Fotos, Optik, Licht, Pflegeprofil), Schusszähler, Pflege- und Verschleißteilen mit Prognose, Wartungsjournal und Zuverlässigkeit
 - **Ausstattung & Teilekiste**: Optiken, Waffenlichter, Baugruppen und Magazine mit eigenem Schusszähler, Batterie-Erinnerung, Einschießdaten, Ab- und Anbauen
@@ -55,19 +65,31 @@ Alle Daten bleiben auf dem jeweiligen Gerät. Dieses Repository enthält nur den
 
 Wichtig: Safari und die installierte App haben getrennte Speicher. Daten immer in der installierten App eintragen.
 
-## Sync zwischen iPhone, iPad und Mac
+## Sicherung und Gerätewechsel
 
-- **Sichern:** Zahnrad → „In iCloud Drive sichern“ → „In Dateien sichern“ → iCloud Drive → `Schuetzenbuch-Sync.json` ersetzen.
-- **Laden:** Zahnrad → „Aus iCloud Drive laden“ → `Schuetzenbuch-Sync.json` wählen.
-- Laden führt zusammen: Pro Eintrag gewinnt die neuere Änderung, Löschungen werden mit übertragen.
+- Unter Einstellungen → **Sync-Datei sichern** die verschlüsselte Datei aufbewahren. Am Computer den Download prüfen und in den gewünschten Ordner verschieben. Auf dem Smartphone das Teilen-Menü nutzen.
+- Bei der ersten Einrichtung auf einem weiteren Gerät **Mit Sync-Datei einrichten** wählen und das Passwort der Datei eingeben.
+- Auf bereits eingerichteten Geräten unter Einstellungen → **Sync-Datei laden** die neueste `Schuetzenbuch-Sync.json` auswählen. Die App führt Einträge zusammen und übernimmt Löschungen. Nach Änderungen eine neue Sicherung anlegen.
 - Fotos können in den Einstellungen vom Sync ausgenommen werden, damit die Datei klein bleibt.
 
 ## Updates
 
-Neue Versionen einfach als Dateien im Repository ersetzen. Die App meldet beim nächsten Start „Neue Version installiert“. Die Daten bleiben erhalten.
+Vor einem Update eine aktuelle Sync-Datei sichern. Die neuen Dateien am bisherigen Ort veröffentlichen, einschließlich `glass.css`, `icons/glass.webp`, `icons/` und `vendor/`. Nach dem Update einmal online neu öffnen und die Versionsnummer in den Einstellungen prüfen. Die lokale Speicherung hängt von Browserprofil und Webadresse ab.
+
+## Lokale Prüfung
+
+Im Projektordner startet `python -m http.server 8000 --bind 127.0.0.1` einen lokalen Webserver. Danach [die App öffnen](http://127.0.0.1:8000/). Ein lokaler Test hat einen eigenen Datenbestand.
+
+Die optionalen Browser-Tests verwenden temporäre Profile und starten ihren eigenen lokalen Server. Für den Betrieb der App werden keine Python-Pakete benötigt.
+
+```sh
+python -m pip install playwright
+python -m playwright install chromium webkit
+python tests/browser_test.py
+```
 
 ## Lizenzen
 
 `vendor/pdf-lib.min.js` stammt aus pdf-lib (MIT-Lizenz, siehe `vendor/LICENSE-pdf-lib.md`).
 
-Version 3.29.0
+Version 3.30.0
